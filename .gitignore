@@ -23,6 +23,10 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
+# 推送脚本临时生成的凭据辅助文件（绝不入库）
+.git-askpass.cmd
+.git-askpass.sh
+
 # 常见的本地配置与凭据文件（即使误创建也不会被提交）
 .env
 .env.*
