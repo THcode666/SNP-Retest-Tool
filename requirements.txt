@@ -1,0 +1,8 @@
+# SNP 重测工具运行与 Windows EXE 打包依赖（增强版）
+# Tkinter 由 python.org 官方 Windows Python 安装包自带，无需 pip 安装。
+pandas>=2.0,<4.0
+openpyxl>=3.1,<4.0
+Pillow>=10.0
+py7zr>=0.20
+rarfile>=4.0
+pyinstaller>=6.0,<7.0

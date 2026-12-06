@@ -1,0 +1,53 @@
+# Python 构建与虚拟环境
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# PyInstaller 打包产物
+build/
+dist/
+*.spec.bak
+
+# 本地备份与临时产物（不入库）
+backup_原版/
+*.log
+*.tmp
+~$*
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 常见的本地配置与凭据文件（即使误创建也不会被提交）
+.env
+.env.*
+*.env
+config.local.*
+settings.local.*
+secrets.*
+credentials.*
+*.key
+*.pem
+*.pfx
+*.p12
+*.keystore
+id_rsa*
+id_ed25519*
+
+# 生成的测试数据与结果
+*.xlsx
+*.csv
+!频点清单示例.csv
+test_output/
+output/
+results/
+
+# 编译器与 IDE
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,1063 @@
+# -*- coding: utf-8 -*-
+"""
+SNP 重测数据统计工具 —— 增强版核心层。
+
+在原 snp_core.py 基础上扩展：
+1. .s2p ~ .s8p 全端口支持，按 N×N 完整矩阵解析；
+2. Wafer ID 自动识别（从路径/文件名），支持按片号筛选重刷；
+3. Point Probe 三种取值模式：精确 / 最近邻 / 插值，并标记每个值来源；
+4. 保留多 S 参数独立统计、min/max 极值、严格离散频点等原有能力。
+
+自研 Touchstone 解析，不依赖 scikit-rf，不修改原始 SNP 文件。
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_left
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+import logging
+import math
+import re
+from typing import Callable
+
+import pandas as pd
+
+import snp_vfs
+
+# ============================================================================
+# 配置区
+# ============================================================================
+
+# 分析模式：band=仅频段重刷，point=仅指定频点重刷，both=两者都做。
+# 频段与频点是并列关系，不是互斥的两种实现。
+ANALYSIS_MODE = "both"        # band / point / both
+
+# S 参数：(输出端口, 输入端口)。None 为 ALL 混合模式。
+S_PARAMETERS: list[tuple[int, int]] | tuple[int, int] | None = [(3, 1), (3, 2)]
+
+EXTREME_MODE = "min"          # min / max
+ZERO_MAGNITUDE_DB = -300.0
+RECURSIVE = True
+
+# Point Probe 取值预设：
+#   exact       精确匹配，容差 FREQ_TOLERANCE_MHZ（1 Hz），缺失即失败
+#   nearest     允许最近邻，容差 NEAREST_TOLERANCE_MHZ
+#   interpolate 允许线性插值
+POINT_PROBE_MODE = "exact"    # exact / nearest / interpolate
+FREQ_TOLERANCE_MHZ = 1e-6     # 精确模式容差 1 Hz
+NEAREST_TOLERANCE_MHZ = 0.05  # 最近邻模式最大允许偏差（MHz）
+
+# 频点清单：每项为一个指定目标频点。
+#   name     频点名称（用于列名与输出标识）
+#   freq_mhz 目标频率 MHz
+#   s_params 该频点适用的 S 参数标签列表；None 表示沿用全局 S_PARAMETERS
+#   spec_lower / spec_upper  该频点独立 Spec 上下限（dB），None 表示不判定
+POINT_LIST: list[dict] = [
+    {"name": "F1", "freq_mhz": 4000.0, "s_params": None,
+     "spec_lower": None, "spec_upper": None},
+]
+
+# 频段配置，每项格式为：
+#     （频段名称，起始频率 MHz，结束频率 MHz，采样步进 MHz，Spec下限, Spec上限）
+# Spec 上下限为 None 表示该频段不做 Pass/Fail 判定。
+BANDS: tuple = (
+    ("3760_3840", 3760.0, 3840.0, 1.0, None, None),
+    ("4020_4050", 4020.0, 4050.0, 1.0, None, None),
+)
+
+# 按 S 参数分别指定统计频段；键为 S 参数标签，值为该参数的频段列表。
+# 未在此字典中配置的参数，自动使用上方全局 BANDS。
+S_PARAMETER_BANDS = {
+    "S31": [("4000_4400", 4000.0, 4400.0, 1.0, None, None)],
+    "S32": [("3700_3900", 3700.0, 3900.0, 1.0, None, None)],
+}
+
+# 频点结果输出方式：
+#   separate  单独输出到 Point_Probe 工作表
+#   combined  与频段结果合并到同一张 Summary 表
+POINT_OUTPUT_MODE = "separate"
+
+# ============================================================================
+# 端口与 Wafer 规则
+# ============================================================================
+
+PORT_COUNT_BY_SUFFIX = {f".s{n}p": n for n in range(2, 9)}
+
+# Wafer ID 识别规则：目录名/文件名中常见的片号写法，按顺序匹配，先命中先用。
+# 保留原始编号前缀（WAFER01 / W01 / WAF-3 各自区分），仅去掉分隔符并转大写，
+# 避免把不同写法的片号错误合并。
+WAFER_PATTERNS: list[str] = [
+    r"(?i)\b(wafer[\s_\-]*[a-z0-9]{1,8})\b",
+    r"(?i)\b(waf[\s_\-]*[a-z0-9]{1,8})\b",
+    r"(?i)(?:^|[\\/_\-])(w[\s_\-]*\d{1,3})(?:$|[\\/_\-.])",
+]
+
+UNGROUPED = "未分组"
+
+PROBE_LABELS = {
+    "exact": "精确",
+    "nearest": "最近邻",
+    "interpolate": "插值",
+}
+
+ANALYSIS_MODES = {
+    "band": "频段重刷",
+    "point": "指定频点重刷",
+    "both": "频段 + 频点",
+}
+
+PASS_FAIL_LABELS = {
+    "PASS": "PASS",
+    "FAIL": "FAIL",
+    "NA": "",
+}
+
+SUMMARY_BASE_COLUMNS = [
+    "源文件名", "wafer_id", "die_x", "die_y", "解析状态", "总体判定", "备注",
+]
+
+DETAIL_COLUMNS = [
+    "源文件名", "wafer_id", "die_x", "die_y",
+    "频段", "S参数", "目标频率_MHz", "实际频率_MHz",
+    "sample_value_dB", "取值方式", "频率偏差_MHz", "插值来源",
+]
+
+# 指定频点重刷的明细工作表列。
+POINT_PROBE_COLUMNS = [
+    "源文件名", "wafer_id", "die_x", "die_y",
+    "频点名称", "目标频率_MHz", "S参数",
+    "sample_value_dB", "取值方式", "实际频率_MHz",
+    "频率偏差_MHz", "插值来源",
+    "Spec下限_dB", "Spec上限_dB", "判定",
+]
+
+FAILED_COLUMNS = ["文件路径", "wafer_id", "失败原因"]
+
+
+# ============================================================================
+# 基础工具
+# ============================================================================
+
+def get_port_count(filepath: Path | str) -> int:
+    suffix = Path(filepath).suffix.lower()
+    if suffix not in PORT_COUNT_BY_SUFFIX:
+        raise ValueError(f"不支持的 SNP 文件类型：{suffix}")
+    return PORT_COUNT_BY_SUFFIX[suffix]
+
+
+def _is_port_pair(value) -> bool:
+    return (
+        isinstance(value, (tuple, list))
+        and len(value) == 2
+        and all(isinstance(p, int) and not isinstance(p, bool) for p in value)
+    )
+
+
+def format_s_parameter(selection) -> str:
+    return "ALL" if selection is None else f"S{selection[0]}{selection[1]}"
+
+
+def get_s_parameter_selections() -> list[tuple[str, tuple[int, int] | None]]:
+    configured = S_PARAMETERS
+    if configured is None:
+        items = [None]
+    elif _is_port_pair(configured):
+        items = [configured]
+    elif isinstance(configured, (tuple, list)):
+        items = list(configured)
+    else:
+        raise ValueError("S_PARAMETERS 必须为 None、端口对，或端口对列表")
+
+    if not items:
+        raise ValueError("S_PARAMETERS 列表不能为空")
+
+    selections, labels = [], set()
+    for selection in items:
+        if selection is None:
+            if len(items) != 1:
+                raise ValueError("ALL 混合模式不能与其他 S 参数同时配置")
+        elif not _is_port_pair(selection):
+            raise ValueError(f"S_PARAMETERS 中的 '{selection}' 不是有效端口对")
+        elif selection[0] < 1 or selection[1] < 1:
+            raise ValueError("S 参数端口编号必须从 1 开始")
+
+        label = format_s_parameter(selection)
+        if label in labels:
+            raise ValueError(f"S_PARAMETERS 中重复配置了 {label}")
+        labels.add(label)
+        selections.append((label, selection))
+
+    return selections
+
+
+def validate_s_parameter(selection, port_count: int) -> int | None:
+    """校验端口对在当前 N 端口文件中的有效性，返回行序矩阵数据对索引。"""
+    if selection is None:
+        return None
+    out_port, in_port = selection
+    if not 1 <= out_port <= port_count:
+        raise ValueError(
+            f"S 参数输出端口 {out_port} 超出当前文件范围：端口数为 {port_count}"
+        )
+    if not 1 <= in_port <= port_count:
+        raise ValueError(
+            f"S 参数输入端口 {in_port} 超出当前文件范围：端口数为 {port_count}"
+        )
+    # Touchstone 完整矩阵按行排列：第 out 行第 in 列。
+    return (out_port - 1) * port_count + (in_port - 1)
+
+
+def get_bands_for_parameter(parameter_label: str):
+    """取得某个 S 参数的频段配置，兼容旧的 4 元组写法（无 Spec）。"""
+    if S_PARAMETER_BANDS is None:
+        bands = BANDS
+    else:
+        if not isinstance(S_PARAMETER_BANDS, dict):
+            raise ValueError("S_PARAMETER_BANDS 必须为 None 或字典")
+        bands = S_PARAMETER_BANDS.get(parameter_label, BANDS)
+
+    normalized = []
+    for band in bands:
+        # 旧配置为 4 元组，补齐为空 Spec。
+        if len(band) == 4:
+            normalized.append((band[0], band[1], band[2], band[3], None, None))
+        elif len(band) == 6:
+            normalized.append(tuple(band))
+        else:
+            raise ValueError(
+                f"{parameter_label} 的频段配置必须包含 4 或 6 个字段："
+                "频段名称、起始频率、结束频率、采样步进（可选 Spec 上下限）"
+            )
+    return normalized
+
+
+def build_sample_frequencies(start_mhz, end_mhz, step_mhz) -> list[float]:
+    """生成目标频点，包含起止点；不能整除时抛错。"""
+    start, end, step = float(start_mhz), float(end_mhz), float(step_mhz)
+    if not all(math.isfinite(v) for v in (start, end, step)):
+        raise ValueError("频段起始、结束和步进频率都必须是有限数字")
+    if start >= end:
+        raise ValueError("起始频率必须小于结束频率")
+    if step <= 0:
+        raise ValueError("采样步进必须大于 0")
+
+    raw = (end - start) / step
+    count = int(round(raw))
+    if not math.isclose(raw, count, rel_tol=0.0, abs_tol=1e-9):
+        raise ValueError(
+            f"频段 {start:g}～{end:g} MHz 不能按 {step:g} MHz 整除，"
+            "请调整起止频率或采样步进"
+        )
+
+    frequencies = [start + i * step for i in range(count + 1)]
+    frequencies[-1] = end
+    return frequencies
+
+
+def normalize_point_list(points: list[dict] | None) -> list[dict]:
+    """
+    规范化频点清单，补齐缺省字段并做基础校验。
+
+    每项返回：name / freq_mhz / s_params / spec_lower / spec_upper
+    s_params 为 None 表示沿用全局 S_PARAMETERS。
+    """
+    normalized = []
+
+    for index, item in enumerate(points or [], start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {index} 个频点配置必须是字典")
+
+        name = str(item.get("name") or "").strip() or f"F{index}"
+        freq_raw = item.get("freq_mhz")
+        try:
+            freq_mhz = float(freq_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"频点 {name} 的频率必须是数字") from exc
+        if not math.isfinite(freq_mhz):
+            raise ValueError(f"频点 {name} 的频率不是有限数字")
+
+        raw_params = item.get("s_params")
+        if raw_params is None:
+            s_params = None
+        else:
+            if isinstance(raw_params, str):
+                raw_params = [p.strip().upper() for p in raw_params.split(",")]
+            s_params = [str(p).strip().upper() for p in raw_params if str(p).strip()]
+            if not s_params:
+                s_params = None
+
+        def _optional_float(value, label):
+            if value is None or value == "":
+                return None
+            try:
+                number = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"频点 {name} 的 {label} 必须是数字") from exc
+            if not math.isfinite(number):
+                raise ValueError(f"频点 {name} 的 {label} 不是有限数字")
+            return number
+
+        spec_lower = _optional_float(item.get("spec_lower"), "Spec下限")
+        spec_upper = _optional_float(item.get("spec_upper"), "Spec上限")
+
+        if spec_lower is not None and spec_upper is not None and spec_lower > spec_upper:
+            raise ValueError(f"频点 {name} 的 Spec 下限大于上限")
+
+        normalized.append({
+            "name": name,
+            "freq_mhz": freq_mhz,
+            "s_params": s_params,
+            "spec_lower": spec_lower,
+            "spec_upper": spec_upper,
+        })
+
+    return normalized
+
+
+def get_point_list() -> list[dict]:
+    """取得规范化后的频点清单。"""
+    return normalize_point_list(POINT_LIST)
+
+
+def judge_spec(value_db: float | None,
+               spec_lower: float | None,
+               spec_upper: float | None) -> str:
+    """
+    按 Spec 上下限判定 PASS / FAIL / 空（不判定）。
+
+    Spec 上下限都为空表示该点不参与判定，返回空串。
+    """
+    if spec_lower is None and spec_upper is None:
+        return ""
+    if value_db is None or not math.isfinite(value_db):
+        return "FAIL"
+    if spec_lower is not None and value_db < spec_lower:
+        return "FAIL"
+    if spec_upper is not None and value_db > spec_upper:
+        return "FAIL"
+    return "PASS"
+
+
+def validate_configuration() -> None:
+    if EXTREME_MODE not in {"min", "max"}:
+        raise ValueError('EXTREME_MODE 只能为 "min" 或 "max"')
+    if POINT_PROBE_MODE not in PROBE_LABELS:
+        raise ValueError("POINT_PROBE_MODE 只能为 exact / nearest / interpolate")
+    if ANALYSIS_MODE not in ANALYSIS_MODES:
+        raise ValueError("ANALYSIS_MODE 只能为 band / point / both")
+    if POINT_OUTPUT_MODE not in {"separate", "combined"}:
+        raise ValueError("POINT_OUTPUT_MODE 只能为 separate / combined")
+    if not isinstance(ZERO_MAGNITUDE_DB, (int, float)) or not math.isfinite(ZERO_MAGNITUDE_DB):
+        raise ValueError("ZERO_MAGNITUDE_DB 必须是有限数值")
+    if not math.isfinite(NEAREST_TOLERANCE_MHZ) or NEAREST_TOLERANCE_MHZ < 0:
+        raise ValueError("NEAREST_TOLERANCE_MHZ 必须是非负有限数字")
+
+    selections = get_s_parameter_selections()
+    for label, _ in selections:
+        bands = get_bands_for_parameter(label)
+        if not bands:
+            raise ValueError(f"{label} 没有配置任何统计频段")
+        names = []
+        for band in bands:
+            if len(band) != 6:
+                raise ValueError(
+                    f"{label} 的频段配置必须含：名称、起始、结束、步进、Spec下限、Spec上限"
+                )
+            names.append(str(band[0]))
+            build_sample_frequencies(band[1], band[2], band[3])
+            if band[4] is not None and band[5] is not None and band[4] > band[5]:
+                raise ValueError(f"{label} 的频段 {band[0]} 的 Spec 下限大于上限")
+        if len(set(names)) != len(names):
+            raise ValueError(f"{label} 内存在重复的频段名称")
+
+    # 频点清单校验：仅在需要频点分析时强制要求非空。
+    if ANALYSIS_MODE in {"point", "both"}:
+        points = get_point_list()
+        if not points:
+            raise ValueError("已选择指定频点重刷，但频点清单为空")
+        point_names = [p["name"] for p in points]
+        if len(set(point_names)) != len(point_names):
+            raise ValueError("频点清单中存在重复的频点名称")
+        valid_labels = {label for label, _ in selections}
+        for point in points:
+            if point["s_params"]:
+                unknown = set(point["s_params"]) - valid_labels
+                if unknown:
+                    raise ValueError(
+                        f"频点 {point['name']} 引用了未配置的 S 参数："
+                        f"{', '.join(sorted(unknown))}"
+                    )
+
+
+def parse_die_coordinates(filename: str) -> tuple[int | float, int | float]:
+    """从文件名按 '_' 分割的第 3、4 字段读取 die x/y 坐标。"""
+    fields = Path(filename).stem.split("_")
+    if len(fields) < 4:
+        raise ValueError("文件名字段不足，按 '_' 分割后至少需要 4 个字段")
+
+    coords = []
+    for name, text in zip(("x", "y"), (fields[2], fields[3])):
+        text = text.strip()
+        if not text:
+            raise ValueError(f"文件名中的 {name} 坐标为空")
+        try:
+            value = float(text)
+        except ValueError as exc:
+            raise ValueError(f"文件名中的 {name} 坐标 '{text}' 无法转换为数字") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"文件名中的 {name} 坐标不是有限数字")
+        coords.append(int(value) if value.is_integer() else value)
+    return coords[0], coords[1]
+
+
+def detect_wafer_id(relative_path: str) -> str:
+    """
+    从包内/夹内相对路径识别 Wafer ID。
+
+    逐段从最具体到最宽泛匹配：优先文件名，其次各级目录名。
+    保留原始编号前缀，仅去除分隔符并转大写，例如 WAFER01 / waf-3 / W03。
+    未命中返回 UNGROUPED。
+    """
+    parts = [Path(relative_path).name, *reversed(Path(relative_path).parts[:-1])]
+    for part in parts:
+        for pattern in WAFER_PATTERNS:
+            match = re.search(pattern, part)
+            if not match:
+                continue
+            token = re.sub(r"[\s_\-]+", "", match.group(1)).upper()
+            if token:
+                return token
+    return UNGROUPED
+
+
+# ============================================================================
+# Touchstone 解析
+# ============================================================================
+
+def _parse_numeric_token(token: str, line_number: int) -> float:
+    try:
+        value = float(token.replace("D", "E").replace("d", "e"))
+    except ValueError as exc:
+        raise ValueError(f"第 {line_number} 行的数值 '{token}' 无法解析") from exc
+    return value
+
+
+def _looks_like_single_line_records(numeric_lines) -> bool:
+    if not numeric_lines:
+        return False
+    expected = None
+    for _, numbers in numeric_lines:
+        if expected is None:
+            expected = len(numbers)
+        elif len(numbers) != expected:
+            return False
+    return True
+
+
+def _convert_s_pair_to_db(first: float, second: float, data_format: str,
+                          line_number: int, pair_index: int) -> float:
+    """把 Touchstone 的 RI/MA/DB 复数对统一换算为 dB。"""
+    if data_format == "DB":
+        magnitude_db, _phase = first, second
+        return magnitude_db
+    if data_format == "MA":
+        magnitude, _phase = first, second
+    elif data_format == "RI":
+        magnitude = math.hypot(first, second)
+    else:
+        raise ValueError(f"第 {line_number} 行的数据格式 {data_format} 无法识别")
+
+    if magnitude <= 0:
+        return ZERO_MAGNITUDE_DB
+    return 20.0 * math.log10(magnitude)
+
+
+def parse_snp_text(text: str, port_count: int) -> tuple[list[float], dict[str, list[float]]]:
+    """自研解析 N 端口 Touchstone 文本，返回频率与各选中 S 参数的 dB 序列。"""
+    s_parameter_pair_count = port_count * port_count
+    numbers_per_frequency = 1 + s_parameter_pair_count * 2
+    selections = get_s_parameter_selections()
+
+    frequency_factors = {"HZ": 1e-6, "KHZ": 1e-3, "MHZ": 1.0, "GHZ": 1e3}
+    frequency_unit, data_format = "GHZ", "MA"
+    option_found, numeric_lines = False, []
+
+    for line_number, raw_line in enumerate(text.splitlines(), 1):
+        content = raw_line.split("!", 1)[0].strip()
+        if not content:
+            continue
+        if content.startswith("#"):
+            tokens = content[1:].strip().split()
+            if not tokens:
+                continue
+            unit = tokens[0].upper()
+            if unit not in frequency_factors:
+                raise ValueError(f"第 {line_number} 行频率单位无法识别：'{tokens[0]}'")
+            formats = [t.upper() for t in tokens[1:] if t.upper() in {"MA", "DB", "RI"}]
+            if not formats:
+                raise ValueError(f"第 {line_number} 行未找到 MA、DB 或 RI 数据格式")
+            frequency_unit, data_format = unit, formats[0]
+            option_found = True
+            continue
+        if content.startswith("[") and "]" in content:
+            continue
+        numbers = [
+            _parse_numeric_token(t, line_number)
+            for t in content.replace(",", " ").split()
+        ]
+        if numbers:
+            numeric_lines.append((line_number, numbers))
+
+    if not option_found:
+        logging.warning("未找到 '#' 选项行，按 Touchstone 默认 GHz、MA 格式处理")
+    if not numeric_lines:
+        raise ValueError("文件中没有找到可解析的频率数据")
+
+    if _looks_like_single_line_records(numeric_lines) and all(
+        len(n) == numbers_per_frequency for _, n in numeric_lines
+    ):
+        records = numeric_lines
+    else:
+        all_numbers, first_line = [], numeric_lines[0][0]
+        for _, numbers in numeric_lines:
+            all_numbers.extend(numbers)
+        if len(all_numbers) % numbers_per_frequency != 0:
+            raise ValueError(
+                f"{port_count} 端口每个频率点应有 {numbers_per_frequency} 个数值，"
+                f"实际总数 {len(all_numbers)} 无法整除"
+            )
+        records = []
+        for offset in range(0, len(all_numbers), numbers_per_frequency):
+            records.append((first_line, all_numbers[offset:offset + numbers_per_frequency]))
+
+    selected_indexes = {
+        label: validate_s_parameter(selection, port_count)
+        for label, selection in selections
+    }
+    values_by_parameter = {label: [] for label, _ in selections}
+    factor = frequency_factors[frequency_unit]
+    frequencies = []
+
+    for line_number, numbers in records:
+        if len(numbers) != numbers_per_frequency:
+            raise ValueError(
+                f"第 {line_number} 行附近含 {len(numbers)} 个数值，"
+                f"{port_count} 端口完整矩阵应为 {numbers_per_frequency} 个"
+            )
+        freq_mhz = numbers[0] * factor
+        if not math.isfinite(freq_mhz):
+            raise ValueError(f"第 {line_number} 行频率换算结果无效")
+
+        data_values = numbers[1:]
+        db_values = [
+            _convert_s_pair_to_db(
+                data_values[i * 2], data_values[i * 2 + 1],
+                data_format, line_number, i,
+            )
+            for i in range(s_parameter_pair_count)
+        ]
+        frequencies.append(freq_mhz)
+        for label, pair_index in selected_indexes.items():
+            value = max(db_values) if pair_index is None else db_values[pair_index]
+            values_by_parameter[label].append(value)
+
+    if not frequencies:
+        raise ValueError("文件中没有生成有效的频率点")
+
+    sorted_indexes = sorted(range(len(frequencies)), key=lambda i: frequencies[i])
+    sorted_frequencies = [frequencies[i] for i in sorted_indexes]
+    for label in values_by_parameter:
+        values = values_by_parameter[label]
+        values_by_parameter[label] = [values[i] for i in sorted_indexes]
+
+    return sorted_frequencies, values_by_parameter
+
+
+# ============================================================================
+# Point Probe
+# ============================================================================
+
+@dataclass
+class ProbePoint:
+    """一个目标频点的取值结果，含完整来源信息。"""
+
+    target_mhz: float
+    value_db: float
+    method: str             # exact / nearest / interpolate
+    actual_mhz: float       # 实际取值频率（插值时为区间重心）
+    deviation_mhz: float
+    source_detail: str      # 插值两端点描述
+
+
+def _find_nearest(freqs: list[float], target: float) -> tuple[float, int]:
+    right = bisect_left(freqs, target)
+    candidates = []
+    if right < len(freqs):
+        candidates.append(right)
+    if right > 0:
+        candidates.append(right - 1)
+    if not candidates:
+        raise ValueError("SNP 中没有频率点")
+    idx = min(candidates, key=lambda i: abs(freqs[i] - target))
+    return abs(freqs[idx] - target), idx
+
+
+def probe_point(freqs: list[float], values: list[float], target: float,
+                mode: str) -> ProbePoint:
+    """按指定模式取目标频点的值，并标记来源。"""
+    if len(freqs) != len(values) or not freqs:
+        raise ValueError("频率与 dB 数据数量不一致或为空")
+
+    if mode == "exact":
+        distance, idx = _find_nearest(freqs, target)
+        if distance > FREQ_TOLERANCE_MHZ:
+            raise ValueError(
+                f"缺少目标频点 {target:g} MHz（最近点偏差 {distance:g} MHz），"
+                "精确模式不做插值"
+            )
+        return ProbePoint(target, values[idx], "exact",
+                          freqs[idx], distance, f"精确命中 {freqs[idx]:g} MHz")
+
+    if mode == "nearest":
+        distance, idx = _find_nearest(freqs, target)
+        # 最近邻模式必须落在允许偏差内，否则仍判失败，避免"最近邻"变成无限制兜底。
+        if distance > NEAREST_TOLERANCE_MHZ:
+            raise ValueError(
+                f"目标频点 {target:g} MHz 无精确匹配，最近点偏差 {distance:g} MHz "
+                f"超过允许的 {NEAREST_TOLERANCE_MHZ:g} MHz"
+            )
+        return ProbePoint(target, values[idx], "nearest",
+                          freqs[idx], distance,
+                          f"最近邻 {freqs[idx]:g} MHz")
+
+    if mode == "interpolate":
+        right = bisect_left(freqs, target)
+        if right <= 0:
+            raise ValueError(f"目标频点 {target:g} MHz 低于 SNP 最小频率，无法插值")
+        if right >= len(freqs):
+            raise ValueError(f"目标频点 {target:g} MHz 高于 SNP 最大频率，无法插值")
+        left_idx = right - 1
+        f0, f1 = freqs[left_idx], freqs[right]
+        if math.isclose(f0, f1, rel_tol=0.0, abs_tol=1e-12):
+            raise ValueError(f"目标频点 {target:g} MHz 附近频率重复，无法插值")
+
+        weight = (target - f0) / (f1 - f0)
+        value = values[left_idx] + weight * (values[right] - values[left_idx])
+        detail = (
+            f"插值 {f0:g}({values[left_idx]:.6g} dB) → "
+            f"{f1:g}({values[right]:.6g} dB)，权重 {weight:.4f}"
+        )
+        return ProbePoint(target, value, "interpolate", target, 0.0, detail)
+
+    raise ValueError(f"不支持的 Point Probe 模式：{mode}")
+
+
+def get_extreme_point(points: list[ProbePoint]) -> ProbePoint:
+    """按 min/max 取极值；相同值保留较低频率的来源点。"""
+    if not points:
+        raise ValueError("没有可比较的采样点")
+    if EXTREME_MODE == "min":
+        return min(points, key=lambda p: (p.value_db, p.actual_mhz))
+    if EXTREME_MODE == "max":
+        return max(points, key=lambda p: (p.value_db, -p.actual_mhz))
+    raise ValueError('EXTREME_MODE 只能为 "min" 或 "max"')
+
+
+# ============================================================================
+# 批处理
+# ============================================================================
+
+def make_empty_summary_row(source_name: str, wafer_id: str) -> dict:
+    row = {
+        "源文件名": source_name,
+        "wafer_id": wafer_id,
+        "die_x": None,
+        "die_y": None,
+        "解析状态": "解析失败",
+        "总体判定": "",
+        "备注": "",
+    }
+    if ANALYSIS_MODE in {"band", "both"}:
+        for label, _ in get_s_parameter_selections():
+            for band in get_bands_for_parameter(label):
+                band_name = band[0]
+                prefix = f"{band_name}_{label}_{EXTREME_MODE}"
+                row[prefix] = None
+                row[f"{prefix}_freq_MHz"] = None
+                row[f"{prefix}_取值方式"] = None
+                row[f"{prefix}_来源"] = None
+                row[f"{prefix}_判定"] = None
+    if ANALYSIS_MODE in {"point", "both"}:
+        for point in get_point_list():
+            for label in _point_parameter_labels(point):
+                prefix = f"{point['name']}_{label}"
+                row[prefix] = None
+                row[f"{prefix}_freq_MHz"] = None
+                row[f"{prefix}_取值方式"] = None
+                row[f"{prefix}_来源"] = None
+                row[f"{prefix}_判定"] = None
+    return row
+
+
+def _point_parameter_labels(point: dict) -> list[str]:
+    """取得该频点适用的 S 参数标签；未指定则用全局配置。"""
+    if point.get("s_params"):
+        return list(point["s_params"])
+    return [label for label, _ in get_s_parameter_selections()]
+
+
+def get_summary_columns() -> list[str]:
+    columns = list(SUMMARY_BASE_COLUMNS)
+    if ANALYSIS_MODE in {"band", "both"}:
+        for label, _ in get_s_parameter_selections():
+            for band in get_bands_for_parameter(label):
+                band_name = band[0]
+                prefix = f"{band_name}_{label}_{EXTREME_MODE}"
+                columns.extend([
+                    prefix,
+                    f"{prefix}_freq_MHz",
+                    f"{prefix}_取值方式",
+                    f"{prefix}_来源",
+                    f"{prefix}_判定",
+                ])
+    if ANALYSIS_MODE in {"point", "both"}:
+        for point in get_point_list():
+            for label in _point_parameter_labels(point):
+                prefix = f"{point['name']}_{label}"
+                columns.extend([
+                    prefix,
+                    f"{prefix}_freq_MHz",
+                    f"{prefix}_取值方式",
+                    f"{prefix}_来源",
+                    f"{prefix}_判定",
+                ])
+    return columns
+
+
+def process_sources(files: list[snp_vfs.SnpSourceFile],
+                    wafer_filter: set[str] | None = None,
+                    progress: Callable[[int, int, str], None] | None = None
+                    ) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+    """
+    处理统一数据源，返回 (results, details, failures, probe_rows)。
+
+    wafer_filter 为 None 表示全部片号；否则只处理选中片号（含"未分组"）。
+    results   每个源文件一行的 Summary 数据
+    details   频段重刷的逐点明细
+    failures  失败文件与失败频点原因
+    probe_rows 指定频点重刷的逐点明细（Point_Probe 工作表）
+    """
+    results, details, failures = [], [], []
+    probe_rows: list[dict] = []
+
+    if wafer_filter is not None:
+        files = [f for f in files if detect_wafer_id(f.relative_path) in wafer_filter]
+
+    total = len(files)
+    for index, entry in enumerate(files, 1):
+        source_name = entry.display_path
+        wafer_id = detect_wafer_id(entry.relative_path)
+        if progress:
+            progress(index, total, source_name)
+
+        row = make_empty_summary_row(source_name, wafer_id)
+
+        try:
+            die_x, die_y = parse_die_coordinates(entry.filename)
+            row["die_x"], row["die_y"] = die_x, die_y
+        except Exception as exc:
+            reason = f"文件名坐标解析失败：{exc}"
+            row["备注"] = reason
+            results.append(row)
+            failures.append({"文件路径": source_name, "wafer_id": wafer_id, "失败原因": reason})
+            continue
+
+        try:
+            port_count = get_port_count(entry.filename)
+            text = entry.read_text()
+            freqs, values_by_parameter = parse_snp_text(text, port_count)
+            selections = get_s_parameter_selections()
+            band_results = []
+            point_results = []
+
+            # 频段重刷：整段缺任一目标点即整文件失败（与原行为一致）。
+            if ANALYSIS_MODE in {"band", "both"}:
+                for label, _ in selections:
+                    for band in get_bands_for_parameter(label):
+                        band_name, start, end, step = band[0], band[1], band[2], band[3]
+                        targets = build_sample_frequencies(start, end, step)
+                        points = [
+                            probe_point(freqs, values_by_parameter[label], target, POINT_PROBE_MODE)
+                            for target in targets
+                        ]
+                        band_results.append((band_name, label, points, band[4], band[5]))
+
+            # 指定频点重刷：每个频点独立取值，失败只影响该点，不影响其他频点。
+            if ANALYSIS_MODE in {"point", "both"}:
+                for spec in get_point_list():
+                    for label in _point_parameter_labels(spec):
+                        try:
+                            point = probe_point(
+                                freqs, values_by_parameter[label],
+                                spec["freq_mhz"], POINT_PROBE_MODE,
+                            )
+                            point_results.append((spec, label, point, None))
+                        except Exception as exc:
+                            point_results.append((spec, label, None, str(exc)))
+        except Exception as exc:
+            reason = f"SNP 读取或频点探测失败：{exc}"
+            row["备注"] = reason
+            results.append(row)
+            failures.append({"文件路径": source_name, "wafer_id": wafer_id, "失败原因": reason})
+            continue
+
+        verdicts = []
+
+        for band_name, label, points, spec_lower, spec_upper in band_results:
+            extreme = get_extreme_point(points)
+            prefix = f"{band_name}_{label}_{EXTREME_MODE}"
+            verdict = judge_spec(extreme.value_db, spec_lower, spec_upper)
+            row[prefix] = extreme.value_db
+            row[f"{prefix}_freq_MHz"] = extreme.actual_mhz
+            row[f"{prefix}_取值方式"] = PROBE_LABELS.get(extreme.method, extreme.method)
+            row[f"{prefix}_来源"] = extreme.source_detail
+            row[f"{prefix}_判定"] = verdict
+            if verdict:
+                verdicts.append(verdict)
+
+            for point in points:
+                details.append({
+                    "源文件名": source_name,
+                    "wafer_id": wafer_id,
+                    "die_x": die_x,
+                    "die_y": die_y,
+                    "频段": band_name,
+                    "S参数": label,
+                    "目标频率_MHz": point.target_mhz,
+                    "实际频率_MHz": point.actual_mhz,
+                    "sample_value_dB": point.value_db,
+                    "取值方式": PROBE_LABELS.get(point.method, point.method),
+                    "频率偏差_MHz": point.deviation_mhz,
+                    "插值来源": point.source_detail,
+                })
+
+        for spec, label, point, error in point_results:
+            prefix = f"{spec['name']}_{label}"
+            if point is None:
+                # 该频点探测失败：记录明细与失败原因，但不中断其他频点。
+                row[prefix] = None
+                row[f"{prefix}_取值方式"] = "失败"
+                row[f"{prefix}_来源"] = error
+                row[f"{prefix}_判定"] = "FAIL" if (
+                    spec["spec_lower"] is not None or spec["spec_upper"] is not None
+                ) else ""
+                failures.append({
+                    "文件路径": source_name,
+                    "wafer_id": wafer_id,
+                    "失败原因": f"频点 {spec['name']} ({label}) 探测失败：{error}",
+                })
+                if row[f"{prefix}_判定"]:
+                    verdicts.append("FAIL")
+                # 失败频点同样要进 Point_Probe 表，否则使用者看不到哪些频点没取到值。
+                probe_rows.append({
+                    "源文件名": source_name,
+                    "wafer_id": wafer_id,
+                    "die_x": die_x,
+                    "die_y": die_y,
+                    "频点名称": spec["name"],
+                    "目标频率_MHz": spec["freq_mhz"],
+                    "S参数": label,
+                    "sample_value_dB": None,
+                    "取值方式": "失败",
+                    "实际频率_MHz": None,
+                    "频率偏差_MHz": None,
+                    "插值来源": error,
+                    "Spec下限_dB": spec["spec_lower"],
+                    "Spec上限_dB": spec["spec_upper"],
+                    "判定": row[f"{prefix}_判定"],
+                })
+                continue
+
+            verdict = judge_spec(point.value_db, spec["spec_lower"], spec["spec_upper"])
+            row[prefix] = point.value_db
+            row[f"{prefix}_freq_MHz"] = point.actual_mhz
+            row[f"{prefix}_取值方式"] = PROBE_LABELS.get(point.method, point.method)
+            row[f"{prefix}_来源"] = point.source_detail
+            row[f"{prefix}_判定"] = verdict
+            if verdict:
+                verdicts.append(verdict)
+
+            probe_rows.append({
+                "源文件名": source_name,
+                "wafer_id": wafer_id,
+                "die_x": die_x,
+                "die_y": die_y,
+                "频点名称": spec["name"],
+                "目标频率_MHz": spec["freq_mhz"],
+                "S参数": label,
+                "sample_value_dB": point.value_db,
+                "取值方式": PROBE_LABELS.get(point.method, point.method),
+                "实际频率_MHz": point.actual_mhz,
+                "频率偏差_MHz": point.deviation_mhz,
+                "插值来源": point.source_detail,
+                "Spec下限_dB": spec["spec_lower"],
+                "Spec上限_dB": spec["spec_upper"],
+                "判定": verdict,
+            })
+
+        row["总体判定"] = (
+            "FAIL" if "FAIL" in verdicts else ("PASS" if verdicts else "")
+        )
+        row["解析状态"] = "成功"
+        parameter_names = ", ".join(item[0] for item in selections)
+        row["备注"] = (
+            f"{port_count}端口；{parameter_names}；{EXTREME_MODE}；"
+            f"{PROBE_LABELS.get(POINT_PROBE_MODE, POINT_PROBE_MODE)}；"
+            f"模式={ANALYSIS_MODES.get(ANALYSIS_MODE, ANALYSIS_MODE)}"
+        )
+        results.append(row)
+
+    return results, details, failures, probe_rows
+
+
+def build_wafer_stats(results: list[dict]) -> list[dict]:
+    """按片号统计文件数、成功数与 Pass/Fail 良率。"""
+    rows = []
+    for wafer_id in sorted({r["wafer_id"] for r in results}):
+        group = [r for r in results if r["wafer_id"] == wafer_id]
+        successes = [r for r in group if r["解析状态"] == "成功"]
+        passed = [r for r in group if r.get("总体判定") == "PASS"]
+        failed = [r for r in group if r.get("总体判定") == "FAIL"]
+        judged = len(passed) + len(failed)
+        rows.append({
+            "wafer_id": wafer_id,
+            "文件总数": len(group),
+            "成功数": len(successes),
+            "失败数": len(group) - len(successes),
+            "判定PASS": len(passed),
+            "判定FAIL": len(failed),
+            "参与判定数": judged,
+            "良率_%": round(len(passed) / judged * 100, 3) if judged else None,
+        })
+    return rows
+
+
+def export_excel(results: list[dict], details: list[dict], failures: list[dict],
+                 probe_rows: list[dict], output_path: Path) -> None:
+    """
+    导出 Excel。
+
+    工作表：
+      Wafer_Summary   片号维度统计（含 Pass/Fail 良率）
+      Summary         每个源文件的汇总（频段结果 + 可选频点结果）
+      Detail_Sampled  频段重刷逐点明细
+      Point_Probe     指定频点重刷逐点明细（combined 模式下并入 Summary）
+      Failed_Files    失败文件与失败频点原因
+    """
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    summary_df = pd.DataFrame(results, columns=get_summary_columns())
+    detail_df = pd.DataFrame(details, columns=DETAIL_COLUMNS)
+    failed_df = pd.DataFrame(failures, columns=FAILED_COLUMNS)
+    probe_df = pd.DataFrame(probe_rows, columns=POINT_PROBE_COLUMNS)
+
+    wafer_df = pd.DataFrame(
+        build_wafer_stats(results),
+        columns=["wafer_id", "文件总数", "成功数", "失败数",
+                 "判定PASS", "判定FAIL", "参与判定数", "良率_%"],
+    )
+
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        wafer_df.to_excel(writer, sheet_name="Wafer_Summary", index=False)
+        summary_df.to_excel(writer, sheet_name="Summary", index=False)
+        detail_df.to_excel(writer, sheet_name="Detail_Sampled", index=False)
+        if POINT_OUTPUT_MODE == "separate":
+            probe_df.to_excel(writer, sheet_name="Point_Probe", index=False)
+        failed_df.to_excel(writer, sheet_name="Failed_Files", index=False)
+
+        for worksheet in writer.book.worksheets:
+            worksheet.freeze_panes = "A2"
+            worksheet.auto_filter.ref = worksheet.dimensions
+            for column_cells in worksheet.columns:
+                lengths = [
+                    len(str(cell.value)) for cell in column_cells if cell.value is not None
+                ]
+                width = min(max(max(lengths, default=0) * 1.2 + 2, 12), 60)
+                worksheet.column_dimensions[column_cells[0].column_letter].width = width
+
+    logging.info("Excel 文件写入成功：%s", output_path)
+
+
+def run_analysis(paths: list[str], output_dir: Path, output_prefix: str,
+                 wafer_filter: set[str] | None = None,
+                 recursive: bool = True,
+                 progress: Callable[[int, int, str], None] | None = None) -> dict:
+    """完整分析流程：加载混合数据源 → 过滤片号 → 统计 → 导出 Excel。"""
+    with snp_vfs.SourceSet(paths, recursive=recursive) as source_set:
+        if not source_set.files:
+            return {
+                "status": "no_data",
+                "output_path": None,
+                "errors": source_set.errors,
+                "total": 0,
+                "success": 0,
+                "failed": 0,
+            }
+
+        results, details, failures, probe_rows = process_sources(
+            source_set.files, wafer_filter=wafer_filter, progress=progress
+        )
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    suffix = "_选中片号" if wafer_filter is not None else ""
+    output_path = Path(output_dir) / f"{output_prefix}{suffix}_{timestamp}.xlsx"
+
+    try:
+        export_excel(results, details, failures, probe_rows, output_path)
+    except Exception as exc:
+        return {
+            "status": "export_failed",
+            "output_path": None,
+            "errors": source_set.errors + [f"Excel 写入失败：{exc}"],
+            "total": len(results),
+            "success": sum(r["解析状态"] == "成功" for r in results),
+            "failed": len(failures),
+        }
+
+    wafer_stats = build_wafer_stats(results)
+    judged = sum(row["参与判定数"] for row in wafer_stats)
+    passed = sum(row["判定PASS"] for row in wafer_stats)
+
+    return {
+        "status": "success",
+        "output_path": str(output_path),
+        "errors": source_set.errors,
+        "total": len(results),
+        "success": sum(r["解析状态"] == "成功" for r in results),
+        "failed": len(failures),
+        "probe_count": len(probe_rows),
+        "judged": judged,
+        "passed": passed,
+        "yield_pct": round(passed / judged * 100, 3) if judged else None,
+    }
+
+
+def apply_settings(settings: dict) -> None:
+    """把 GUI 配置写入模块级变量（单 worker 线程，无并发冲突）。"""
+    global S_PARAMETERS, EXTREME_MODE, POINT_PROBE_MODE
+    global ZERO_MAGNITUDE_DB, S_PARAMETER_BANDS, BANDS
+    global ANALYSIS_MODE, POINT_LIST, POINT_OUTPUT_MODE, NEAREST_TOLERANCE_MHZ
+
+    S_PARAMETERS = settings["S_PARAMETERS"]
+    EXTREME_MODE = settings["EXTREME_MODE"]
+    POINT_PROBE_MODE = settings["POINT_PROBE_MODE"]
+    ZERO_MAGNITUDE_DB = float(settings["ZERO_MAGNITUDE_DB"])
+    S_PARAMETER_BANDS = settings["S_PARAMETER_BANDS"]
+    BANDS = settings["BANDS"]
+    ANALYSIS_MODE = settings["ANALYSIS_MODE"]
+    POINT_LIST = settings["POINT_LIST"]
+    POINT_OUTPUT_MODE = settings["POINT_OUTPUT_MODE"]
+    NEAREST_TOLERANCE_MHZ = float(settings["NEAREST_TOLERANCE_MHZ"])

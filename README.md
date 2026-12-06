@@ -1,0 +1,142 @@
+# SNP 重测数据统计工具
+
+面向射频/滤波器产线的 SNP（Touchstone）重测数据统计工具。
+
+自研 Touchstone 解析器，**不依赖 scikit-rf**；支持 .s2p ~ .s8p 全端口；
+可免解压直接读取 zip / tar / tar.gz / tgz / 7z / rar 压缩包；
+提供「频段重刷」与「指定频点重刷」两种并列分析模式，输出带 Pass/Fail 判定与良率统计的 Excel。
+
+---
+
+## 功能
+
+### 数据接入
+
+- 本地文件夹，支持递归扫描子目录
+- 压缩包免解压直读：`.zip` / `.tar` / `.tar.gz` / `.tgz` / `.7z` / `.rar`
+- 压缩包内递归扫描，多级目录同样可识别
+- 多个压缩包可同时加载，且压缩包与文件夹可混合加载
+- 7-Zip 已内置进 EXE，目标机器无需安装任何解压软件
+
+### 端口支持
+
+- `.s2p` ~ `.s8p` 全支持，按 N×N 完整矩阵解析（N 端口每频点 N² 个 S 参数）
+- 支持 Touchstone `RI` / `MA` / `DB` 三种数据格式，频率单位 HZ ~ GHZ 自动换算
+
+### 片号（Wafer ID）识别
+
+- 从路径或文件名自动识别：`WAFER01` / `waf-3` / `W03` 等写法
+- 加载后弹出选择框勾选要重刷的片号，只处理选中片号
+- 未识别出片号的文件归入「未分组」
+
+### 两种分析模式（并列，可同时执行）
+
+**频段重刷**
+
+- 每个频段、每个 S 参数、每个极值模式（min / max），按「起始频率 + N × 步进」严格读取离散频点
+- 缺少目标频点则整文件失败，记录到 `Failed_Files`，不插值、不用邻近频率替代
+
+**指定频点重刷（Point Probe）**
+
+- 每个频点可配置独立 S 参数与独立 Spec 上下限
+- 取值预设对频段与频点同时生效：
+  - `exact` —— 精确匹配，容差 1 Hz
+  - `nearest` —— 最近邻，偏差上限可配，超限仍判失败
+  - `interpolate` —— 线性插值，记录两端点与权重
+- 每个频点独立输出：实测值、来源标记（exact / nearest / interpolated）、实际频率、频率偏差、插值来源
+- 频点失败只影响该频点，不中断其他频点与其他文件
+
+### Pass/Fail 与良率
+
+- 频段极值与频点实测值都按各自 Spec 上下限判定
+- 文件总体判定：任一判定项 FAIL 即为 FAIL
+- 良率 = 判定 PASS 数 ÷ 参与判定数，按片号统计
+
+### Excel 输出
+
+| 工作表 | 内容 |
+|--------|------|
+| `Wafer_Summary` | 片号维度统计：文件数、成功/失败、判定 PASS/FAIL、参与判定数、良率_% |
+| `Summary` | 每个源文件一行，含频段与频点结果、总体判定 |
+| `Detail_Sampled` | 频段重刷逐点明细 |
+| `Point_Probe` | 指定频点重刷逐点明细（可切换为并入 `Summary`） |
+| `Failed_Files` | 失败文件与失败频点原因 |
+
+---
+
+## 快速开始
+
+### 运行源码
+
+```bat
+:: 1. 创建虚拟环境并安装依赖
+py -3 -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+
+:: 2. 启动图形界面
+.venv\Scripts\python snp_gui_pro.py
+```
+
+### 打包成 EXE
+
+```bat
+build_pro.bat
+```
+
+产物为 `dist\SNP重测工具_增强版.exe`：单文件、无控制台窗口、带图标，可直接拷贝到其他 Windows 电脑使用。
+
+> 重新打包前请先删除 `__pycache__` 目录，否则 PyInstaller 可能复用旧字节码导致改动未生效。
+
+---
+
+## 项目结构
+
+```
+snp_gui_pro.py      图形界面：配置面板、频点清单、片号选择、启动动画
+snp_core_pro.py     核心：Touchstone 解析、频点探测、Pass/Fail、Excel 导出
+snp_vfs.py          数据接入：文件夹与各格式压缩包的统一读取
+make_icon.py        图标生成：SNP 波形 + 扳手
+build_pro.bat       Windows 一键打包脚本
+tools/              内置的 7-Zip（LGPL，仅用于读取 7z / rar）
+```
+
+---
+
+## 使用要点
+
+- **S 参数命名**：`S(输出端口)(输入端口)`，例如 `S31` 表示信号 PORT 1 → PORT 3，支持 `S11` ~ `S88`
+- **五端口产品端口定义**：PORT 1 = Band1 TX、PORT 2 = Band1 RX、PORT 3 = Band3 TX、PORT 4 = Band3 RX、PORT 5 = ANT
+- **die 坐标**：从源文件名按 `_` 分割的第 3、4 个字段读取，例如 `product_A_12_-3_test.s5p` → die_x=12, die_y=-3
+- **频点清单批量维护**：支持从剪贴板批量粘贴（列顺序：名称, 频点MHz, S参数, Spec下限, Spec上限）、CSV 导入导出
+- **界面署名**：修改 `snp_gui_pro.py` 中的 `AUTHOR` 常量，或用环境变量 `SNP_AUTHOR` 覆盖
+
+更详细的说明见 `使用说明_增强版.txt`。
+
+---
+
+## 依赖
+
+| 依赖 | 用途 |
+|------|------|
+| pandas / openpyxl | Excel 读写 |
+| Pillow | 图标生成 |
+| py7zr / rarfile | 压缩包读取（7z / rar 兜底方案） |
+| pyinstaller | 打包 EXE |
+| Tkinter | 图形界面（随官方 Windows Python 附带，无需 pip 安装） |
+
+---
+
+## 许可证与第三方组件
+
+本项目源码以 MIT 许可证发布，详见 `LICENSE`。
+
+`tools/` 目录下包含 [7-Zip](https://www.7-zip.org/) 的 `7z.exe` 与 `7z.dll`（版本 24.08 x64），
+用于读取 `.7z` 与 `.rar` 压缩包。7-Zip 采用 GNU LGPL 许可证并附带 unRAR 许可限制，
+其许可文件随附于 `tools/7-Zip-LICENSE.txt`。二进制再分发需保留该许可信息。
+
+---
+
+## 免责声明
+
+本工具仅用于生产测试数据统计分析，不修改任何原始 SNP 文件。
+使用者需自行确保数据处理符合所在组织的规范与合规要求。
