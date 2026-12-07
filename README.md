@@ -108,7 +108,7 @@ tools/              内置的 7-Zip（LGPL，仅用于读取 7z / rar）
 - **五端口产品端口定义**：PORT 1 = Band1 TX、PORT 2 = Band1 RX、PORT 3 = Band3 TX、PORT 4 = Band3 RX、PORT 5 = ANT
 - **die 坐标**：从源文件名按 `_` 分割的第 3、4 个字段读取，例如 `product_A_12_-3_test.s5p` → die_x=12, die_y=-3
 - **频点清单批量维护**：支持从剪贴板批量粘贴（列顺序：名称, 频点MHz, S参数, Spec下限, Spec上限）、CSV 导入导出
-- **界面署名**：修改 `snp_gui_pro.py` 中的 `AUTHOR` 常量，或用环境变量 `SNP_AUTHOR` 覆盖
+- **界面署名**：右下角显示 `Auther：Morris Hou`，改 `snp_gui_pro.py` 的 `AUTHOR` 常量或用环境变量 `SNP_AUTHOR` 覆盖
 
 更详细的说明见 `使用说明_增强版.txt`。
 

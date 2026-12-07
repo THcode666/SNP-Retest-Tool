@@ -38,7 +38,7 @@ APP_NAME = "SNP 重测数据统计工具"
 APP_VERSION = "2.1.0"
 
 # 界面右下角署名。可在此修改，或通过环境变量 SNP_AUTHOR 覆盖。
-AUTHOR = os.environ.get("SNP_AUTHOR", "Auther：Your Name")
+AUTHOR = os.environ.get("SNP_AUTHOR", "Auther：Morris Hou")
 
 FONT_FAMILY = "Microsoft YaHei UI"
 
