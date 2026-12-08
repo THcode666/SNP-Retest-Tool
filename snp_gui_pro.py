@@ -25,9 +25,12 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import tkinter as tk
+import traceback
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -35,7 +38,7 @@ import snp_core_pro as core
 import snp_vfs
 
 APP_NAME = "SNP 重测数据统计工具"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 
 # 界面右下角署名。可在此修改，或通过环境变量 SNP_AUTHOR 覆盖。
 AUTHOR = os.environ.get("SNP_AUTHOR", "Auther：Morris Hou")
@@ -54,6 +57,72 @@ DEFAULT_POINT_ROWS = [
 ]
 
 PARAMETER_PATTERN = re.compile(r"^S([1-8])([1-8])$")
+
+
+def app_dir() -> Path:
+    """程序所在目录：打包后是 EXE 目录，源码运行时是脚本目录。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def _writable(folder: Path) -> bool:
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        probe = folder / ".snp_write_probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def default_output_dir() -> Path:
+    """
+    结果默认写到哪里。
+
+    以前固定用 Path.cwd()：从快捷方式、任务栏或「以管理员运行」启动时
+    cwd 可能是 System32 等不可写目录，Excel 必然写失败，用户只看到「没反应」。
+    """
+    for candidate in (
+        app_dir(),
+        Path.home() / "Desktop",
+        Path.home() / "Documents",
+        Path(tempfile.gettempdir()),
+    ):
+        if _writable(candidate):
+            return candidate
+    return Path.cwd()
+
+
+def install_crash_logging() -> Path:
+    """
+    把未捕获异常写到 snp_crash.log。
+
+    EXE 是 console=False，主线程/线程里抛异常时窗口直接消失或按钮无响应，
+    现场完全看不到原因；落盘日志是唯一的排查依据。
+    """
+    log_path = app_dir() / "snp_crash.log"
+
+    def _write(kind: str, exc_type, exc, tb) -> None:
+        try:
+            with log_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"\n[{datetime.now():%Y-%m-%d %H:%M:%S}] {kind}\n")
+                handle.write("".join(traceback.format_exception(exc_type, exc, tb)))
+        except OSError:
+            pass
+
+    def _hook(exc_type, exc, tb):
+        _write("未捕获异常", exc_type, exc, tb)
+
+    def _thread_hook(args):
+        _write(f"线程 {getattr(args.thread, 'name', '?')} 异常",
+               args.exc_type, args.exc_value, args.exc_traceback)
+
+    sys.excepthook = _hook
+    threading.excepthook = _thread_hook
+    return log_path
+
 
 
 # ============================================================================
@@ -490,6 +559,8 @@ class SnpGuiProApp:
         self.source_paths: list[str] = []
         self.wafer_counts: dict[str, int] = {}
         self.last_output_dir: Path | None = None
+        # 结果输出目录：默认 EXE/脚本同目录，不可写时自动退到桌面。
+        self.output_dir: Path = default_output_dir()
         self.controls_to_disable: list[tuple[tk.Widget, str]] = []
 
         self.input_var = tk.StringVar()
@@ -636,13 +707,16 @@ class SnpGuiProApp:
         self._build_status_section(main)
 
     def _build_source_section(self, parent):
-        frame = ttk.LabelFrame(parent, text="1. 数据源（文件夹与压缩包可混合，多选）", padding=10)
+        frame = ttk.LabelFrame(parent, text="1. 数据源（SNP 文件 / 文件夹 / 压缩包可混合，多选）", padding=10)
         frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
 
         button_bar = ttk.Frame(frame)
         button_bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        ttk.Button(
+            button_bar, text="添加 SNP 文件…", command=self.add_snp_files
+        ).pack(side="left", padx=(0, 6))
         ttk.Button(
             button_bar, text="添加文件夹…", command=self.add_folder
         ).pack(side="left", padx=(0, 6))
@@ -681,8 +755,8 @@ class SnpGuiProApp:
         ttk.Label(
             frame,
             text=(
-                "支持 .zip / .tar / .tar.gz / .tgz / .7z / .rar，压缩包无需预先解压；"
-                "扫描片号后可选择只重刷部分 Wafer。"
+                "可直接选中零散的 .s2p~.s8p 文件，也可选文件夹或 .zip/.tar/.tar.gz/"
+                ".tgz/.7z/.rar（压缩包无需解压）；扫描片号后可选择只重刷部分 Wafer。"
             ),
             style="Hint.TLabel",
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
@@ -771,8 +845,8 @@ class SnpGuiProApp:
             (self.point_output_combo, "readonly"),
             (self.recursive_check, "normal"),
             (self.prefix_entry, "normal"),
-            self.zero_entry,
-            self.nearest_tol_entry,
+            (self.zero_entry, "normal"),
+            (self.nearest_tol_entry, "normal"),
         ])
 
     def _build_parameter_section(self, parent):
@@ -962,17 +1036,46 @@ class SnpGuiProApp:
         if paths:
             self._add_paths(list(paths))
 
+    def add_snp_files(self):
+        """直接挑选零散的 SNP 文件：现场最常见的用法。"""
+        paths = filedialog.askopenfilenames(
+            title="选择 SNP 文件（可多选）",
+            filetypes=[
+                ("SNP 文件", "*.s2p *.s3p *.s4p *.s5p *.s6p *.s7p *.s8p"),
+                ("所有文件", "*.*"),
+            ],
+            parent=self.root,
+        )
+        if paths:
+            self._add_paths(list(paths))
+
     def _add_paths(self, paths: list[str]):
         added = 0
+        rejected: list[str] = []
         for raw in paths:
             path = str(raw).strip().strip("\"'")
             if path in self.source_paths:
+                continue
+            candidate = Path(path)
+            if not (
+                candidate.is_dir()
+                or snp_vfs.is_archive(candidate)
+                or snp_vfs.is_snp_file(candidate)
+            ):
+                rejected.append(candidate.name)
                 continue
             self.source_paths.append(path)
             added += 1
         if added:
             self._refresh_source_list()
             self.status_var.set(f"已添加 {added} 个数据源，共 {len(self.source_paths)} 个")
+        if rejected:
+            messagebox.showwarning(
+                "已跳过不支持的文件",
+                "以下文件不是 SNP 文件也不是支持的压缩包，已跳过：\n"
+                + "\n".join(rejected[:10]),
+                parent=self.root,
+            )
 
     def remove_selected_source(self):
         selected = set(self.source_list.curselection())
@@ -992,12 +1095,21 @@ class SnpGuiProApp:
         self.source_list.delete(0, "end")
         for path in self.source_paths:
             p = Path(path)
-            kind = "压缩包" if snp_vfs.is_archive(p) else "文件夹"
+            if snp_vfs.is_archive(p):
+                kind = "压缩包"
+            elif p.is_dir():
+                kind = "文件夹"
+            elif snp_vfs.is_snp_file(p):
+                kind = "SNP文件"
+            else:
+                kind = "未知"
             self.source_list.insert("end", f"[{kind}] {path}")
 
     def scan_wafers(self):
         if not self.source_paths:
-            messagebox.showwarning("无数据源", "请先添加文件夹或压缩包。", parent=self.root)
+            messagebox.showwarning(
+                "无数据源", "请先添加 SNP 文件、文件夹或压缩包。", parent=self.root
+            )
             return
         if self.running:
             return
@@ -1378,9 +1490,11 @@ class SnpGuiProApp:
         if not pairs:
             raise ValueError("请至少配置一个 S 参数")
 
+        # 全局 BANDS 只作为「某参数未单独配频段」时的回落值，
+        # 之前用 [:1] 只取第一个频段，回落到别的参数时会悄悄少算频段。
         bands = tuple(
             band for group in selections.values() for band in group
-        )[:1]
+        )
 
         point_list = []
         for row in self.point_rows:
@@ -1410,7 +1524,9 @@ class SnpGuiProApp:
             return
 
         if not self.source_paths:
-            messagebox.showwarning("无数据源", "请先添加文件夹或压缩包。", parent=self.root)
+            messagebox.showwarning(
+                "无数据源", "请先添加 SNP 文件、文件夹或压缩包。", parent=self.root
+            )
             return
 
         try:
@@ -1424,17 +1540,30 @@ class SnpGuiProApp:
 
         self._set_running(True)
         self._append_log("─" * 76)
+        self._append_log(
+            f"开始分析：{len(self.source_paths)} 个数据源，"
+            f"模式={core.ANALYSIS_MODES.get(settings['ANALYSIS_MODE'], settings['ANALYSIS_MODE'])}，"
+            f"频点 {len(settings['POINT_LIST'])} 个，取值={settings['POINT_PROBE_MODE']}"
+        )
+        self._append_log(f"结果目录：{self.output_dir}")
         self.status_var.set("正在分析并生成 Excel…")
+
+        # Tk 变量只能在主线程读取：在 worker 里访问 StringVar/BooleanVar 会抛
+        # RuntimeError: main thread is not in main loop，整次分析直接失败。
+        paths = list(self.source_paths)
+        output_dir = self.output_dir
+        prefix = self.output_prefix_var.get().strip() or "SNP重测结果"
+        recursive = self.recursive_var.get()
 
         def worker():
             try:
                 with contextlib.redirect_stderr(_QueueWriter(self.event_queue)):
                     report = core.run_analysis(
-                        paths=self.source_paths,
-                        output_dir=Path.cwd(),
-                        output_prefix=self.output_prefix_var.get().strip() or "SNP重测结果",
+                        paths=paths,
+                        output_dir=output_dir,
+                        output_prefix=prefix,
                         wafer_filter=wafer_filter,
-                        recursive=self.recursive_var.get(),
+                        recursive=recursive,
                         progress=lambda i, total, name: self.event_queue.put((
                             "progress", f"[{i}/{total}] {Path(name).name}"
                         )),
@@ -1453,7 +1582,14 @@ class SnpGuiProApp:
 
     def _set_running(self, running: bool):
         self.running = running
-        for widget, normal_state in self.controls_to_disable:
+        for item in self.controls_to_disable:
+            # 兼容历史写法：既接受 (控件, 恢复状态)，也接受裸控件。
+            # 裸控件做元组解包会走 tkinter 的 __getitem__ → cget(int) 直接抛 TypeError，
+            # 之前正是这一处让「开始处理」按钮点下去毫无反应。
+            if isinstance(item, tuple):
+                widget, normal_state = item
+            else:
+                widget, normal_state = item, "normal"
             try:
                 widget.configure(state="disabled" if running else normal_state)
             except Exception:
@@ -1541,8 +1677,19 @@ class SnpGuiProApp:
                 parent=self.root,
             )
         elif status == "no_data":
+            errors = report.get("errors") or []
+            detail = "\n".join(errors[:6])
             self.status_var.set("没有可处理的数据")
-            messagebox.showwarning("无数据", "没有找到可处理的 SNP 文件。", parent=self.root)
+            self._append_log("未发现可处理的 SNP 文件，原因如下：")
+            for error in errors[:20]:
+                self._append_log(f"  · {error}")
+            messagebox.showwarning(
+                "没有找到可处理的 SNP 文件",
+                "所选数据源里没有解析到 SNP 文件。\n"
+                "请确认选中的是 .s2p~.s8p 文件、包含它们的文件夹，或支持的压缩包。"
+                + (f"\n\n具体原因：\n{detail}" if detail else ""),
+                parent=self.root,
+            )
         else:
             self.status_var.set("处理失败")
             messagebox.showerror(
@@ -1563,6 +1710,8 @@ class SnpGuiProApp:
     def open_output_folder(self):
         if self.last_output_dir and self.last_output_dir.exists():
             self._open_path(self.last_output_dir)
+        elif self.output_dir.exists():
+            self._open_path(self.output_dir)
         elif self.source_paths:
             self._open_path(Path(self.source_paths[0]))
 
@@ -1621,8 +1770,68 @@ def enable_windows_dpi_awareness():
             pass
 
 
+def run_selftest(argv: list[str]) -> int:
+    """
+    打包后自检：不开界面，直接跑一遍完整分析并落盘日志。
+
+    现场排查用：`SNP重测工具.exe --selftest <数据源路径>`
+    能验证内置 7z、pandas/openpyxl、压缩包免解压读取在目标机器上是否真的可用。
+    """
+    index = argv.index("--selftest")
+    target = argv[index + 1] if len(argv) > index + 1 else str(default_output_dir())
+    log_path = app_dir() / f"selftest_{datetime.now():%Y%m%d_%H%M%S}.log"
+    lines: list[str] = []
+
+    def emit(text: str) -> None:
+        lines.append(str(text))
+        print(text)
+
+    ok = False
+    try:
+        emit(f"时间       ：{datetime.now():%Y-%m-%d %H:%M:%S}")
+        emit(f"EXE        ：{sys.executable}")
+        emit(f"frozen     ：{getattr(sys, 'frozen', False)}")
+        emit(f"数据源     ：{target}")
+        emit(f"7z.exe     ：{snp_vfs.find_7z()}")
+        emit(f"输出目录   ：{app_dir()}")
+
+        core.validate_configuration()
+        report = core.run_analysis(
+            paths=[target], output_dir=app_dir(),
+            output_prefix="自检", recursive=True,
+        )
+        for key in ("status", "total", "success", "failed", "probe_count"):
+            emit(f"{key:<11}: {report.get(key)}")
+        if report.get("errors"):
+            for error in report["errors"][:10]:
+                emit(f"  错误提示：{error}")
+
+        output = report.get("output_path")
+        if output and Path(output).is_file():
+            import openpyxl
+            workbook = openpyxl.load_workbook(output, read_only=True)
+            emit(f"Excel 工作表：{workbook.sheetnames}")
+            workbook.close()
+            ok = report.get("status") == "success"
+        emit("结论       ：" + ("通过" if ok else "未通过"))
+    except Exception:
+        emit("自检异常：\n" + traceback.format_exc())
+
+    try:
+        log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"日志：{log_path}")
+    except OSError:
+        pass
+    return 0 if ok else 1
+
+
 def main():
+    install_crash_logging()
     enable_windows_dpi_awareness()
+
+    if "--selftest" in sys.argv:
+        sys.exit(run_selftest(sys.argv))
+
     root = tk.Tk()
     # tk.Tk() 创建时自带一个可见的 200x200 默认窗口，
     # 不立刻 withdraw 的话会在启动动画前闪现一个小白框。

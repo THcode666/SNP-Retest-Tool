@@ -50,6 +50,8 @@ id_ed25519*
 test_output/
 output/
 results/
+自检结果/
+_tmp_test/
 
 # 编译器与 IDE
 .vscode/

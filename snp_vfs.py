@@ -110,6 +110,7 @@ class SourceSet:
         self.errors: list[str] = []
         self._temp_dirs: list[str] = []
         self._handles: list[object] = []
+        self._seen: set[str] = set()
 
         for raw in paths:
             path = Path(str(raw).strip().strip("\"'")).expanduser()
@@ -120,8 +121,22 @@ class SourceSet:
                 self._load_archive(path)
             elif path.is_dir():
                 self._load_folder(path, recursive)
+            elif path.is_file() and is_snp_file(path):
+                # 用户最自然的操作就是直接选中若干 .s2p~.s8p 文件，
+                # 这里必须支持单文件，否则会被判成「不支持的输入类型」而整体无数据。
+                self._load_single_file(path)
             else:
-                self.errors.append(f"不支持的输入类型：{path}")
+                self.errors.append(
+                    f"不支持的输入类型：{path}（请选择文件夹、压缩包或 .s2p~.s8p 文件）"
+                )
+
+    def _add(self, entry: SnpSourceFile) -> None:
+        """按 (来源标签, 包内路径) 去重，避免文件夹与其内单文件被重复统计。"""
+        key = f"{entry.source_label}|{entry.relative_path}"
+        if key in self._seen:
+            return
+        self._seen.add(key)
+        self.files.append(entry)
 
     def __enter__(self) -> "SourceSet":
         return self
@@ -160,13 +175,23 @@ class SourceSet:
             except ValueError:
                 relative = entry.name
 
-            self.files.append(SnpSourceFile(
+            self._add(SnpSourceFile(
                 source_label=folder.name,
                 relative_path=relative,
                 filename=entry.name,
                 read_text=lambda p=entry: _read_text_file(p),
                 origin="folder",
             ))
+
+    def _load_single_file(self, path: Path) -> None:
+        """单个 SNP 文件：片号从文件名/父目录名识别。"""
+        self._add(SnpSourceFile(
+            source_label=path.parent.name or path.drive or "单文件",
+            relative_path=path.name,
+            filename=path.name,
+            read_text=lambda p=path: _read_text_file(p),
+            origin="file",
+        ))
 
     # ------------------------------------------------------------------
     # zip / tar 系：标准库内存读取
@@ -204,7 +229,7 @@ class SourceSet:
             if not is_snp_file(Path(filename)):
                 continue
 
-            self.files.append(SnpSourceFile(
+            self._add(SnpSourceFile(
                 source_label=archive.name,
                 relative_path=decoded.replace("\\", "/"),
                 filename=filename,
@@ -232,7 +257,7 @@ class SourceSet:
             if not is_snp_file(Path(filename)):
                 continue
 
-            self.files.append(SnpSourceFile(
+            self._add(SnpSourceFile(
                 source_label=archive.name,
                 relative_path=member.name.replace("\\", "/"),
                 filename=filename,
@@ -286,7 +311,7 @@ class SourceSet:
 
         for entry in entries:
             relative = str(entry.relative_to(root)).replace("\\", "/")
-            self.files.append(SnpSourceFile(
+            self._add(SnpSourceFile(
                 source_label=archive.name,
                 relative_path=relative,
                 filename=entry.name,
