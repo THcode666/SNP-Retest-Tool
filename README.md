@@ -88,6 +88,10 @@ build_pro.bat
 
 > 重新打包前请先删除 `__pycache__` 目录，否则 PyInstaller 可能复用旧字节码导致改动未生效。
 
+图标说明：`app_icon.ico` 内含 16~256 共 9 个尺寸的**原生渲染**图，并在 spec 的 `datas` 中随 EXE 打包。
+因此窗口图标（`iconbitmap`）与 EXE 文件图标同源，桌面 / 标题栏 / 任务栏在任何 DPI 下取到的都是对应尺寸，不会放大发虚。
+改图标只需改 `make_icon.py` 后重新执行 `python make_icon.py` 再打包；若资源管理器仍显示旧图标，那是系统图标缓存，执行 `ie4uinit.exe -show` 或重启资源管理器即可。
+
 ### 现场自检 / 排障
 
 EXE 无控制台窗口，出问题时默认看不到任何报错。为此内置了两条排查通道：
@@ -116,7 +120,7 @@ python 验证_功能回归.py        :: 28 项回归：单文件、压缩包、�
 snp_gui_pro.py      图形界面：配置面板、频点清单、片号选择、启动动画、崩溃日志、--selftest
 snp_core_pro.py     核心：Touchstone 解析、频点探测、Pass/Fail、Excel 导出
 snp_vfs.py          数据接入：单文件 / 文件夹 / 各格式压缩包的统一读取
-make_icon.py        图标生成：SNP 波形 + 扳手
+make_icon.py        图标生成：SNP 波形 + 扳手，逐尺寸渲染多尺寸 ICO
 make_mock_snp.py    生成模拟 SNP 样例数据
 验证_功能回归.py     28 项功能回归自检
 build_pro.bat       Windows 一键打包脚本

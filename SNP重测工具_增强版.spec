@@ -5,7 +5,9 @@ a = Analysis(
     ['snp_gui_pro.py'],
     pathex=[],
     binaries=[('tools/7z.exe', 'tools'), ('tools/7z.dll', 'tools')],
-    datas=[],
+    # 图标必须打进包里：窗口图标靠 iconbitmap 读这个 ICO，
+    # 不打进去的话 EXE 里就没有资源可读，任务栏只能显示 Tk 默认图标。
+    datas=[('app_icon.ico', '.'), ('app_icon.png', '.')],
     hiddenimports=['pandas', 'openpyxl'],
     hookspath=[],
     hooksconfig={},

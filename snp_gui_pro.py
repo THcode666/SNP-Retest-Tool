@@ -38,7 +38,9 @@ import snp_core_pro as core
 import snp_vfs
 
 APP_NAME = "SNP 重测数据统计工具"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
+# 任务栏图标归属标识，随意改名会导致系统把窗口当成另一个程序
+APP_USER_MODEL_ID = "THcode.SNPRetestTool.2"
 
 # 界面右下角署名。可在此修改，或通过环境变量 SNP_AUTHOR 覆盖。
 AUTHOR = os.environ.get("SNP_AUTHOR", "Auther：Morris Hou")
@@ -623,13 +625,8 @@ class SnpGuiProApp:
         self.root.minsize(860, 620)
         self.base_width = width
 
-        # 窗口图标
-        icon_path = self._resource_path("app_icon.ico")
-        if icon_path.exists():
-            try:
-                self.root.iconbitmap(str(icon_path))
-            except Exception:
-                pass
+        # 窗口图标：交给多尺寸 ICO，由系统按当前 DPI 选最清晰的一档
+        apply_window_icon(self.root)
 
         style = ttk.Style(self.root)
         if sys.platform == "win32" and "vista" in style.theme_names():
@@ -652,12 +649,6 @@ class SnpGuiProApp:
         style.configure("Hint.TLabel", foreground="#7A8899")
         style.configure("Status.TLabel", foreground="#174A7C")
         style.configure("Treeview", rowheight=24)
-
-    def _resource_path(self, name: str) -> Path:
-        """兼容 PyInstaller 打包后的资源目录。"""
-        if getattr(sys, "frozen", False):
-            return Path(getattr(sys, "_MEIPASS", ".")) / name
-        return Path(__file__).resolve().parent / name
 
     def _apply_font_scale(self, scale: float):
         style = ttk.Style(self.root)
@@ -1770,6 +1761,62 @@ def enable_windows_dpi_awareness():
             pass
 
 
+def set_app_user_model_id(app_id: str = APP_USER_MODEL_ID) -> None:
+    """
+    给进程设置显式 AppUserModelID。
+
+    Windows 默认按程序路径决定任务栏按钮归属。PyInstaller 单文件每次启动都会
+    解压到不同的 _MEIxxxx 临时目录，任务栏可能把窗口归到「无归属」的默认图标，
+    表现就是任务栏图标和桌面/EXE 图标不一致。显式指定 ID 后归属稳定。
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception:
+        pass
+
+
+def resource_dir() -> Path:
+    """资源目录：源码运行时是脚本所在目录，打包后是 _MEIPASS。"""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", "."))
+    return Path(__file__).resolve().parent
+
+
+def apply_window_icon(window: tk.Misc) -> bool:
+    """
+    设置窗口图标。
+
+    优先用多尺寸 ICO：Windows 的 Tk 实现会按系统图标尺寸（16/24/32/48…）
+    从 ICO 里挑最合适的一张，高分屏下也不会糊。旧版 ICO 只有 16×16 一张，
+    所以标题栏和任务栏都是放大出来的糊图。
+    """
+    ico = resource_dir() / "app_icon.ico"
+    if ico.is_file():
+        try:
+            window.iconbitmap(default=str(ico))
+            return True
+        except Exception:
+            try:
+                window.iconbitmap(str(ico))
+                return True
+            except Exception:
+                pass
+
+    png = resource_dir() / "app_icon.png"
+    if png.is_file():
+        try:
+            photo = tk.PhotoImage(file=str(png))
+            window.iconphoto(True, photo)
+            window._icon_photo = photo  # 防止被回收导致图标消失
+            return True
+        except Exception:
+            pass
+    return False
+
+
 def run_selftest(argv: list[str]) -> int:
     """
     打包后自检：不开界面，直接跑一遍完整分析并落盘日志。
@@ -1828,11 +1875,15 @@ def run_selftest(argv: list[str]) -> int:
 def main():
     install_crash_logging()
     enable_windows_dpi_awareness()
+    # 必须在创建任何窗口之前设置，否则任务栏已经按默认身份分组了
+    set_app_user_model_id()
 
     if "--selftest" in sys.argv:
         sys.exit(run_selftest(sys.argv))
 
     root = tk.Tk()
+    # 图标要在窗口映射到任务栏之前设好，否则任务栏会先缓存默认的 Tk 图标
+    apply_window_icon(root)
     # tk.Tk() 创建时自带一个可见的 200x200 默认窗口，
     # 不立刻 withdraw 的话会在启动动画前闪现一个小白框。
     root.withdraw()

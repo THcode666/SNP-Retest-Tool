@@ -40,17 +40,13 @@ if errorlevel 1 goto build_failed
 
 echo.
 echo [3/4] 使用 PyInstaller 构建单文件、无控制台窗口的 EXE（内置 7-Zip 与图标）……
+rem 必须清掉 __pycache__，否则 PyInstaller 可能复用旧字节码，改动看似没生效
+if exist "__pycache__" rmdir /s /q "__pycache__"
 if exist "build" rmdir /s /q "build"
 if exist "dist\SNP重测工具_增强版.exe" del /q "dist\SNP重测工具_增强版.exe"
 
-"%PYTHON_EXE%" -m PyInstaller --noconfirm --onefile --windowed --noupx ^
-  --name "SNP重测工具_增强版" ^
-  --icon "app_icon.ico" ^
-  --add-binary "tools\7z.exe;tools" ^
-  --add-binary "tools\7z.dll;tools" ^
-  --hidden-import "pandas" ^
-  --hidden-import "openpyxl" ^
-  "snp_gui_pro.py"
+rem 统一走 spec：图标与 7z 资源都在 spec 里声明，避免命令行参数漏项
+"%PYTHON_EXE%" -m PyInstaller --noconfirm "SNP重测工具_增强版.spec"
 if errorlevel 1 goto build_failed
 
 echo.

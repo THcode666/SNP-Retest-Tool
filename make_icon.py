@@ -1,9 +1,16 @@
 # -*- coding: utf-8 -*-
 """
-生成软件图标：SNP 波形 + 右下角扳手。
+生成软件图标：SNP 带通波形 + 扳手徽标。
 
-高分辨率超采样绘制，输出多尺寸 ICO（供 EXE 与窗口标题栏）与 PNG 预览。
-不依赖外部素材，纯代码绘制。
+设计要点（上一版的关键缺陷）
+- 旧版把 16×16 的图交给 Pillow 当 ICO 基准，`sizes` 里超过 16 的尺寸全被跳过，
+  最终 ICO 只有一张 16×16，Windows 只能把它放大到 32/48/256 —— 所以到处都糊。
+- 旧版是「2048 画一次再缩小」，细小描边（刻度、数据点、发光）缩到 16px 只剩淡影。
+
+本版改为：每个尺寸单独渲染（按目标像素反推线宽与细节等级），
+再用 8 倍超采样降采样抗锯齿，ICO 内写入 16~256 全部原生尺寸。
+
+用法：python make_icon.py
 """
 
 from __future__ import annotations
@@ -11,218 +18,234 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw
 
-BASE = 512
-SS = 4
-SIZE = BASE * SS
+# 归一化设计尺寸：1.0 代表整块图标边长，所有几何按比例定义，便于逐尺寸重绘。
+SS = 8  # 超采样倍数
 
+ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+PNG_SIZE = 512
 
-def lerp(a, b, t):
-    return a + (b - a) * t
-
-
-def bg_gradient(size: int) -> Image.Image:
-    """深蓝黑对角渐变背景。"""
-    img = Image.new("RGBA", (size, size))
-    px = img.load()
-    top = (14, 27, 46)
-    bottom = (10, 18, 34)
-    for y in range(size):
-        t = y / size
-        r = int(lerp(top[0], bottom[0], t))
-        g = int(lerp(top[1], bottom[1], t))
-        b = int(lerp(top[2], bottom[2], t))
-        for x in range(size):
-            px[x, y] = (r, g, b, 255)
-    return img
+# 配色
+NAVY_TOP = (23, 47, 76)
+NAVY_BOTTOM = (10, 21, 36)
+RIM = (62, 132, 180)
+WAVE = (96, 226, 244)
+WAVE_GLOW = (70, 200, 226)
+WAVE_FILL = (72, 200, 232, 46)
+STEEL = (222, 231, 241)
+STEEL_DARK = (150, 168, 186)
+BADGE_BG = (11, 25, 41)
 
 
-def draw_wave(layer: Image.Image, size: int) -> None:
-    """绘制带通型 S 参数波形（S21 插损曲线）及淡色填充。"""
+def sigmoid(t: float) -> float:
+    return 1.0 / (1.0 + math.exp(-t))
+
+
+def tile_gradient(w: int, h: int) -> Image.Image:
+    """深蓝纵向渐变底。"""
+    mask = Image.linear_gradient("L").resize((w, h), Image.BILINEAR)
+    top = Image.new("RGBA", (w, h), NAVY_TOP + (255,))
+    bottom = Image.new("RGBA", (w, h), NAVY_BOTTOM + (255,))
+    return Image.composite(bottom, top, mask)
+
+
+def wave_curve(width: int, height: int, samples: int = 420) -> list[tuple[float, float]]:
+    """带通波形折线（归一化坐标 → 画布像素）。"""
+    x0, x1 = 0.100, 0.900
+    y_base, y_top = 0.640, 0.305
+    points: list[tuple[float, float]] = []
+    for i in range(samples + 1):
+        tx = i / samples
+        x = x0 + (x1 - x0) * tx
+        rise = sigmoid((tx - 0.300) / 0.033)
+        fall = 1.0 - sigmoid((tx - 0.715) / 0.036)
+        env = rise * fall
+        ripple = 0.008 * math.sin((tx - 0.285) * 30) * env
+        noise = 0.004 * math.sin(tx * 17) * (1 - env)
+        y = y_base - (y_base - y_top) * (env + ripple + noise)
+        points.append((x * width, y * height))
+    return points
+
+
+def paste_solid(layer: Image.Image, color: tuple[int, int, int], mask: Image.Image) -> None:
+    """用蒙版把纯色贴进图层（不用 ImageDraw 的 alpha 混合，避免叠绘色斑）。"""
+    solid = Image.new("RGBA", layer.size, color + (255,))
+    layer.paste(solid, (0, 0), mask)
+
+
+def stroke_polygon(pts: list[tuple[float, float]], half: float) -> list[tuple[float, float]]:
+    """
+    把折线转成等宽轮廓多边形。
+
+    PIL 的 ImageDraw.line(width=..., joint="curve") 在绘制超宽折线时，
+    线段与接缝圆会重复叠画，边缘出现密集竖条毛刺（16~256 全尺寸都有）。
+    手工按法线偏移生成上下两条边，再合成闭合多边形，边缘绝对干净。
+    """
+    upper: list[tuple[float, float]] = []
+    lower: list[tuple[float, float]] = []
+    n = len(pts)
+    for i, (x, y) in enumerate(pts):
+        # 用相邻点估算切线，端点退化为单侧差分
+        x0, y0 = pts[max(i - 1, 0)]
+        x1, y1 = pts[min(i + 1, n - 1)]
+        dx, dy = x1 - x0, y1 - y0
+        length = math.hypot(dx, dy) or 1.0
+        nx, ny = -dy / length, dx / length
+        upper.append((x + nx * half, y + ny * half))
+        lower.append((x - nx * half, y - ny * half))
+    return upper + lower[::-1]
+
+
+def draw_wave(layer: Image.Image, size_px: int) -> None:
+    """绘制波形：向下渐隐的填充 + 等宽描边（线宽随目标尺寸调整）。"""
+    w, h = layer.size
+    pts = wave_curve(w, h)
+    stroke = max(1.7, size_px * 0.068) * SS  # 目标像素线宽 → 超采样画布线宽
+
+    # 1) 曲线下方淡青填充：直落画布底部并向下渐隐，避免出现生硬的水平切线
+    fill_mask = Image.new("L", layer.size, 0)
+    ImageDraw.Draw(fill_mask).polygon([(0, h)] + pts + [(w, h)], fill=255)
+    fade = Image.eval(
+        Image.linear_gradient("L").resize(layer.size, Image.BILINEAR),
+        lambda v: int(96 - v * 0.32),  # 顶部最亮，越往下越淡
+    )
+    fill_mask = ImageChops.multiply(fill_mask, fade)
+    paste_solid(layer, WAVE_FILL[:3], fill_mask)
+
+    # 2) 描边：偏移多边形，无接缝、无毛刺
+    line_mask = Image.new("L", layer.size, 0)
+    lm = ImageDraw.Draw(line_mask)
+    lm.polygon(stroke_polygon(pts, stroke / 2), fill=255)
+    # 两端补圆头
+    for px, py in (pts[0], pts[-1]):
+        lm.ellipse([px - stroke / 2, py - stroke / 2,
+                    px + stroke / 2, py + stroke / 2], fill=255)
+
+    # 小图标时发光会糊成一片，只在较大尺寸加一层很薄的辉光
+    if size_px >= 48:
+        from PIL import ImageFilter
+
+        glow = line_mask.filter(
+            ImageFilter.GaussianBlur(radius=size_px * 0.013 * SS)
+        ).point(lambda v: int(v * 0.5))
+        paste_solid(layer, WAVE_GLOW, glow)
+
+    paste_solid(layer, WAVE, line_mask)
+
+
+def draw_wrench(layer: Image.Image, size_px: int) -> None:
+    """右下角扳手徽标：深色底盘 + 钢色开口扳手，小尺寸保持同一轮廓。"""
+    w, h = layer.size
     d = ImageDraw.Draw(layer, "RGBA")
-    s = size / BASE
 
-    x0, x1 = 58 * s, 430 * s
-    y_high, y_low = 168 * s, 320 * s
-    pass_start, pass_end = 150 * s, 322 * s
+    cx, cy = 0.765 * w, 0.785 * h
+    badge_r = 0.205 * w
 
-    def sigmoid(t):
-        return 1.0 / (1.0 + math.exp(-t))
+    # 底盘：压住波形尾巴，让扳手在任何背景下都能分离
+    disc = Image.new("L", layer.size, 0)
+    dd = ImageDraw.Draw(disc)
+    dd.ellipse([cx - badge_r, cy - badge_r, cx + badge_r, cy + badge_r], fill=255)
+    paste_solid(layer, BADGE_BG, disc)
 
-    def wave_y(x):
-        # 上升沿 / 通带 / 下降沿
-        rise = sigmoid((x - pass_start) / (11 * s))
-        fall = 1.0 - sigmoid((x - pass_end) / (13 * s))
-        envelope = rise * fall
-        # 通带内轻微 ripple，阻带内小噪声
-        ripple = 5 * s * math.sin((x - pass_start) / (9 * s)) * envelope
-        noise = 2.2 * s * math.sin(x / (4 * s)) * (1 - envelope)
-        return lerp(y_low, y_high, envelope) + ripple + noise
+    rim = Image.new("L", layer.size, 0)
+    ImageDraw.Draw(rim).ellipse(
+        [cx - badge_r, cy - badge_r, cx + badge_r, cy + badge_r],
+        outline=110, width=max(1, int(0.007 * w)),
+    )
+    paste_solid(layer, RIM, rim)
 
-    steps = 360
-    points = []
-    for i in range(steps + 1):
-        x = lerp(x0, x1, i / steps)
-        points.append((x, wave_y(x)))
+    angle = math.radians(-38)
+    ca, sa = math.cos(angle), math.sin(angle)
 
-    # 渐变填充到基线
-    fill = Image.new("RGBA", layer.size, (0, 0, 0, 0))
-    fd = ImageDraw.Draw(fill, "RGBA")
-    poly = points + [(x1, y_low + 26 * s), (x0, y_low + 26 * s)]
-    fd.polygon(poly, fill=(74, 141, 255, 42))
+    def pt(u: float, v: float) -> tuple[float, float]:
+        # (u, v) 为相对徽标中心的归一化偏移（1.0 = 整块图标边长）
+        ux, vy = u * w, v * h
+        return cx + ux * ca - vy * sa, cy + ux * sa + vy * ca
 
-    # 波形主体描边（外发光 + 主线）
-    glow = Image.new("RGBA", layer.size, (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow, "RGBA")
-    gd.line(points, fill=(77, 208, 225, 120), width=int(15 * s), joint="curve")
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=int(9 * s)))
-    layer.alpha_composite(glow)
-    layer.alpha_composite(fill)
+    mask = Image.new("L", layer.size, 0)
+    md = ImageDraw.Draw(mask)
 
-    d.line(points, fill=(110, 224, 240, 255), width=int(7 * s), joint="curve")
+    # 手柄：细长条 + 圆头
+    handle_end, half_w = 0.170, 0.030
+    md.polygon(
+        [pt(-0.060, -half_w), pt(handle_end, -half_w),
+         pt(handle_end, half_w), pt(-0.060, half_w)],
+        fill=255,
+    )
+    ex, ey = pt(handle_end, 0)
+    cap = half_w * w
+    md.ellipse([ex - cap, ey - cap, ex + cap, ey + cap], fill=255)
 
-    # 数据点标记
-    for frac in (0.18, 0.34, 0.5, 0.66, 0.82):
-        idx = int(frac * steps)
-        px, py = points[idx]
-        d.ellipse(
-            [px - 5 * s, py - 5 * s, px + 5 * s, py + 5 * s],
-            fill=(233, 250, 255, 255),
-            outline=(77, 208, 225, 255),
-            width=int(2 * s),
+    # 头部：实心圆头 + 外侧 U 形钳口（开口扳手的典型轮廓，比"圆孔+细缝"更好认）
+    head_r = 0.088
+    hx, hy = pt(-0.108, 0)
+    hr = head_r * w
+    md.ellipse([hx - hr, hy - hr, hx + hr, hy + hr], fill=255)
+
+    jaw_half = 0.040
+    md.polygon(
+        [pt(-0.108 - head_r * 1.4, -jaw_half), pt(-0.108 + 0.004, -jaw_half),
+         pt(-0.108 + 0.004, jaw_half), pt(-0.108 - head_r * 1.4, jaw_half)],
+        fill=0,
+    )
+    jx, jy = pt(-0.108 + 0.020, 0)
+    jr = 0.040 * w
+    md.ellipse([jx - jr, jy - jr, jx + jr, jy + jr], fill=0)
+
+    paste_solid(layer, STEEL, mask)
+
+
+def render(size_px: int) -> Image.Image:
+    """渲染单个目标尺寸：超采样绘制后降采样，边缘干净无锯齿。"""
+    canvas = size_px * SS
+    img = tile_gradient(canvas, canvas)
+
+    # 圆角蒙版
+    mask = Image.new("L", (canvas, canvas), 0)
+    radius = 0.19 * canvas
+    ImageDraw.Draw(mask).rounded_rectangle(
+        [0, 0, canvas - 1, canvas - 1], radius=radius, fill=255
+    )
+
+    draw_wave(img, size_px)
+    draw_wrench(img, size_px)
+
+    # 外框描边：足够大时才画，小尺寸描边只会让边缘发灰
+    if size_px >= 40:
+        ImageDraw.Draw(img).rounded_rectangle(
+            [1, 1, canvas - 2, canvas - 2],
+            radius=radius,
+            outline=RIM + (140,),
+            width=max(1, int(0.010 * canvas)),
         )
 
-    # 坐标基线
-    d.line(
-        [x0, y_low + 26 * s, x1, y_low + 26 * s],
-        fill=(90, 120, 160, 110),
-        width=int(2 * s),
-    )
-    for tick in range(6):
-        tx = lerp(x0, x1, tick / 5)
-        d.line(
-            [tx, y_low + 22 * s, tx, y_low + 31 * s],
-            fill=(120, 150, 190, 150),
-            width=int(2 * s),
-        )
-
-
-def draw_wrench(layer: Image.Image, size: int) -> None:
-    """右下角开口扳手，银灰带高光，倾斜 -45°。"""
-    s = size / BASE
-    d = ImageDraw.Draw(layer, "RGBA")
-
-    cx, cy = 372 * s, 372 * s
-    angle = math.radians(-45)
-
-    def rotate(px, py):
-        ca, sa = math.cos(angle), math.sin(angle)
-        return cx + px * ca - py * sa, cy + px * sa + py * ca
-
-    def oval_points(rx, ry, n=48):
-        return [rotate(rx * math.cos(2 * math.pi * i / n),
-                       ry * math.sin(2 * math.pi * i / n)) for i in range(n)]
-
-    # 手柄（沿 +x 局部方向延伸，远端圆角）
-    handle_pts = [
-        rotate(0, -17 * s), rotate(120 * s, -17 * s),
-        rotate(120 * s, 17 * s), rotate(0, 17 * s),
-    ]
-    d.polygon(handle_pts, fill=(196, 208, 222, 255))
-    # 手柄末端圆弧
-    hx, hy = rotate(120 * s, 0)
-    d.ellipse(
-        [hx - 17 * s, hy - 17 * s, hx + 17 * s, hy + 17 * s],
-        fill=(196, 208, 222, 255),
-    )
-    # 手柄中缝高光
-    d.line([rotate(8 * s, -8 * s), rotate(112 * s, -8 * s)],
-           fill=(232, 240, 248, 200), width=int(4 * s))
-
-    # 头部：外圆 + 内圆挖空 + 开口缺口
-    outer = [rotate(52 * s * math.cos(2 * math.pi * i / 64),
-                    52 * s * math.sin(2 * math.pi * i / 64)) for i in range(64)]
-    d.polygon(outer, fill=(210, 221, 232, 255))
-
-    # 内圆用透明挖空（局部坐标半径 26）
-    inner = [rotate(26 * s * math.cos(2 * math.pi * i / 64),
-                    26 * s * math.sin(2 * math.pi * i / 64)) for i in range(64)]
-    # 先在临时层画内圆透明，再合成
-    # 直接覆盖背景色不理想，改用 polygon 的“even-odd”近似：画环形扇区
-    # 重画为环形：外圈 - 内圈（开口方向保留）
-    d.polygon(outer, fill=(210, 221, 232, 255))
-
-    # 开口：从中心沿局部 -x 方向切出一条缝（透明度 0）
-    gap_pts = [
-        rotate(-4 * s, -25 * s), rotate(-62 * s, -13 * s),
-        rotate(-62 * s, 13 * s), rotate(-4 * s, 25 * s),
-    ]
-    d.polygon(gap_pts, fill=(0, 0, 0, 0))
-
-    # 内孔透明（用背景近似色填充，使开口可辨）
-    d.polygon(inner, fill=(14, 27, 46, 255))
-
-    # 再补一次开口，确保切穿内孔
-    d.polygon(gap_pts, fill=(0, 0, 0, 0))
-
-    # 头部高光弧
-    d.arc(
-        [cx - 52 * s, cy - 52 * s, cx + 52 * s, cy + 52 * s],
-        start=200, end=300, fill=(245, 250, 255, 210), width=int(6 * s),
-    )
+    img.putalpha(mask)
+    return img.resize((size_px, size_px), Image.LANCZOS)
 
 
 def main() -> None:
     out_dir = Path(__file__).resolve().parent
 
-    # 背景
-    img = bg_gradient(SIZE)
+    # 逐尺寸原生渲染，ICO 内每个尺寸都是真图，不靠系统放大
+    frames = {size: render(size) for size in ICO_SIZES}
 
-    # 圆角蒙版
-    mask = Image.new("L", (SIZE, SIZE), 0)
-    md = ImageDraw.Draw(mask)
-    md.rounded_rectangle(
-        [10 * SS, 10 * SS, SIZE - 10 * SS, SIZE - 10 * SS],
-        radius=92 * SS, fill=255,
-    )
-
-    # 波形层
-    wave_layer = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    draw_wave(wave_layer, SIZE)
-    img.alpha_composite(wave_layer)
-
-    # 扳手层
-    wrench_layer = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    draw_wrench(wrench_layer, SIZE)
-    img.alpha_composite(wrench_layer)
-
-    # 外描边
-    edge = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
-    ed = ImageDraw.Draw(edge)
-    ed.rounded_rectangle(
-        [10 * SS, 10 * SS, SIZE - 10 * SS, SIZE - 10 * SS],
-        radius=92 * SS, outline=(70, 150, 210, 190), width=int(4 * SS),
-    )
-    img.alpha_composite(edge)
-
-    img.putalpha(mask)
-
-    # 缩小到 512 预览
-    preview = img.resize((BASE, BASE), Image.LANCZOS)
-    preview.save(out_dir / "app_icon.png")
-
-    # 多尺寸 ICO
-    sizes = [16, 24, 32, 48, 64, 128, 256]
-    resized = [preview.resize((s, s), Image.LANCZOS) for s in sizes]
-    resized[0].save(
+    base = frames[256]
+    base.save(
         out_dir / "app_icon.ico",
         format="ICO",
-        sizes=[(s, s) for s in sizes],
+        sizes=[(s, s) for s in ICO_SIZES],
+        append_images=[frames[s] for s in ICO_SIZES if s != 256],
     )
 
+    # 预览图独立渲染 512，不用放大，细节更实
+    render(PNG_SIZE).save(out_dir / "app_icon.png")
+
+    with Image.open(out_dir / "app_icon.ico") as check:
+        actual = sorted(check.info.get("sizes", []))
     print(f"图标已生成：{out_dir / 'app_icon.ico'}")
-    print(f"预览图：{out_dir / 'app_icon.png'}")
+    print(f"内含尺寸  ：{actual}")
+    print(f"预览图    ：{out_dir / 'app_icon.png'}")
 
 
 if __name__ == "__main__":
