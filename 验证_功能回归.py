@@ -153,19 +153,34 @@ def scenario_probe_modes() -> None:
 
 def scenario_excel_layout() -> None:
     import pandas as pd
+    # 根目录下 3 个片号文件夹各自独立输出一份 Excel（统一写到 OUT 便于检查）。
     report = run([str(DATA)], "F_Excel")
-    sheets = pd.ExcelFile(report["output_path"]).sheet_names
-    check("Excel 含 5 张表", sheets == ["Wafer_Summary", "Summary",
-                                        "Detail_Sampled", "Point_Probe", "Failed_Files"],
+    outputs = report.get("output_paths") or []
+    check("自动识别 3 个 SNP 文件夹并各输出一份 Excel",
+          report["status"] == "success" and report.get("group_count") == 3
+          and len(outputs) == 3,
+          f"groups={report.get('group_count')} outputs={len(outputs)}")
+    first_path = outputs[0]
+    sheets = pd.ExcelFile(first_path).sheet_names
+    check("每组 Excel 含 5 张表", sheets == ["Wafer_Summary", "Summary",
+                                            "Detail_Sampled", "Point_Probe", "Failed_Files"],
           str(sheets))
-    summary = pd.read_excel(report["output_path"], sheet_name="Summary")
+    summary = pd.read_excel(first_path, sheet_name="Summary")
     check("Summary 同时含频段列与频点列",
           "4000_4400_S31_min" in summary.columns and "F1_S31" in summary.columns)
-    probe = pd.read_excel(report["output_path"], sheet_name="Point_Probe")
+    probe = pd.read_excel(first_path, sheet_name="Point_Probe")
     check("Point_Probe 含取值方式/来源/判定",
           {"取值方式", "插值来源", "判定"} <= set(probe.columns))
-    wafer = pd.read_excel(report["output_path"], sheet_name="Wafer_Summary")
+    wafer = pd.read_excel(first_path, sheet_name="Wafer_Summary")
     check("Wafer_Summary 有良率列", "良率_%" in wafer.columns)
+    # 每个文件夹的 Excel 只包含自己文件夹内的文件，互相不混。
+    for item in report["groups"]:
+        frame = pd.read_excel(item["output_path"], sheet_name="Summary")
+        expected_wafer = Path(item["group"]).name
+        wafers = set(frame["wafer_id"])
+        check(f"分组 {item['group']} 只含本文件夹数据",
+              len(frame) == item["total"] and wafers == {expected_wafer},
+              f"rows={len(frame)} wafers={wafers}")
 
 
 def scenario_gui() -> None:

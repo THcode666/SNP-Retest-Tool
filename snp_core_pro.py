@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 import logging
 import math
+import os
 import re
 from typing import Callable
 
@@ -108,10 +109,12 @@ PORT_COUNT_BY_SUFFIX = {f".s{n}p": n for n in range(2, 9)}
 # Wafer ID 识别规则：目录名/文件名中常见的片号写法，按顺序匹配，先命中先用。
 # 保留原始编号前缀（WAFER01 / W01 / WAF-3 各自区分），仅去掉分隔符并转大写，
 # 避免把不同写法的片号错误合并。
+# 片号后紧跟 "_" 的情况很常见（WAFER05_site_30_5.s4p）："_" 在正则里属于单词字符，
+# 用 \b 会匹配失败，所以改用显式分隔符/行尾做右边界。
 WAFER_PATTERNS: list[str] = [
-    r"(?i)\b(wafer[\s_\-]*[a-z0-9]{1,8})\b",
-    r"(?i)\b(waf[\s_\-]*[a-z0-9]{1,8})\b",
-    r"(?i)(?:^|[\\/_\-])(w[\s_\-]*\d{1,3})(?:$|[\\/_\-.])",
+    r"(?i)(?<![A-Z0-9])(wafer[\s_\-]*[a-z0-9]{1,8})(?=$|[\\/_\-.])",
+    r"(?i)(?<![A-Z0-9])(waf[\s_\-]*[a-z0-9]{1,8})(?=$|[\\/_\-.])",
+    r"(?i)(?:^|[\\/_\-])(w[\s_\-]*\d{1,3})(?=$|[\\/_\-.])",
 ]
 
 UNGROUPED = "未分组"
@@ -676,9 +679,14 @@ def parse_snp_text(text: str, port_count: int) -> tuple[list[float], dict[str, l
         label: validate_s_parameter(selection, port_count)
         for label, selection in selections
     }
+    # 只换算被选中的 S 参数：4 端口文件有 16 个 S 参数，以前每个频点全部算一遍
+    # 再挑 2 个，大文件批量重刷时白白多花 8 倍三角/对数运算。
+    need_all = any(index is None for index in selected_indexes.values())
+    needed_indexes = sorted({index for index in selected_indexes.values() if index is not None})
     values_by_parameter = {label: [] for label, _ in selections}
     factor = frequency_factors[frequency_unit]
     frequencies = []
+    convert = _convert_s_pair_to_db
 
     for line_number, numbers in records:
         if len(numbers) != numbers_per_frequency:
@@ -691,16 +699,25 @@ def parse_snp_text(text: str, port_count: int) -> tuple[list[float], dict[str, l
             raise ValueError(f"第 {line_number} 行频率换算结果无效")
 
         data_values = numbers[1:]
-        db_values = [
-            _convert_s_pair_to_db(
-                data_values[i * 2], data_values[i * 2 + 1],
-                data_format, line_number, i,
-            )
-            for i in range(s_parameter_pair_count)
-        ]
+        if need_all:
+            all_db = [
+                convert(data_values[i * 2], data_values[i * 2 + 1],
+                        data_format, line_number, i)
+                for i in range(s_parameter_pair_count)
+            ]
+            cache = all_db
+            max_db = max(all_db)
+        else:
+            cache = {
+                i: convert(data_values[i * 2], data_values[i * 2 + 1],
+                           data_format, line_number, i)
+                for i in needed_indexes
+            }
+            max_db = None
+
         frequencies.append(freq_mhz)
         for label, pair_index in selected_indexes.items():
-            value = max(db_values) if pair_index is None else db_values[pair_index]
+            value = max_db if pair_index is None else cache[pair_index]
             values_by_parameter[label].append(value)
 
     if not frequencies:
@@ -811,7 +828,50 @@ def get_extreme_point(points: list[ProbePoint],
 # 批处理
 # ============================================================================
 
-def make_empty_summary_row(source_name: str, wafer_id: str) -> dict:
+def _wafer_id_of(entry: snp_vfs.SnpSourceFile) -> str:
+    """识别文件片号：优先使用带父目录层级的 wafer_path（兼容单独选中的文件）。"""
+    path = getattr(entry, "wafer_path", "") or entry.relative_path
+    return detect_wafer_id(path)
+
+
+def _build_run_plan() -> dict:
+    """
+    一次性预计算本次分析的配置计划。
+
+    以前每个文件都要重新校验配置、生成目标频率列表、规范化频点清单，
+    几千上万个文件时重复开销可观；这里统一算好，循环里只做取值和判定。
+    """
+    selections = get_s_parameter_selections()
+    bands_by_label: dict[str, list[tuple[str, list[float], float | None, float | None]]] = {}
+    for label, _ in selections:
+        bands = []
+        for band in get_bands_for_parameter(label):
+            bands.append((
+                str(band[0]),
+                build_sample_frequencies(band[1], band[2], band[3]),
+                band[4],
+                band[5],
+            ))
+        bands_by_label[label] = bands
+
+    points: list[tuple[dict, list[str], float]] = []
+    if ANALYSIS_MODE in {"point", "both"}:
+        for spec in get_point_list():
+            points.append((spec, _point_parameter_labels(spec), float(spec["freq_mhz"])))
+
+    spec_plan = get_spec_compare_plan() if SPEC_COMPARE_ENABLED else None
+    return {
+        "selections": selections,
+        "bands_by_label": bands_by_label,
+        "points": points,
+        "spec_plan": spec_plan,
+        "extreme_mode": EXTREME_MODE,
+        "probe_mode": POINT_PROBE_MODE,
+        "analysis_mode": ANALYSIS_MODE,
+    }
+
+
+def _make_empty_summary_row(source_name: str, wafer_id: str, plan: dict | None = None) -> dict:
     row = {
         "源文件名": source_name,
         "wafer_id": wafer_id,
@@ -821,26 +881,31 @@ def make_empty_summary_row(source_name: str, wafer_id: str) -> dict:
         "总体判定": "",
         "备注": "",
     }
-    if ANALYSIS_MODE in {"band", "both"}:
-        for label, _ in get_s_parameter_selections():
-            for band in get_bands_for_parameter(label):
-                band_name = band[0]
-                prefix = f"{band_name}_{label}_{EXTREME_MODE}"
+    plan = plan or _build_run_plan()
+    if plan["analysis_mode"] in {"band", "both"}:
+        for label, _ in plan["selections"]:
+            for band_name, _targets, _lower, _upper in plan["bands_by_label"][label]:
+                prefix = f"{band_name}_{label}_{plan['extreme_mode']}"
                 row[prefix] = None
                 row[f"{prefix}_freq_MHz"] = None
                 row[f"{prefix}_取值方式"] = None
                 row[f"{prefix}_来源"] = None
                 row[f"{prefix}_判定"] = None
-    if ANALYSIS_MODE in {"point", "both"}:
-        for point in get_point_list():
-            for label in _point_parameter_labels(point):
-                prefix = f"{point['name']}_{label}"
+    if plan["analysis_mode"] in {"point", "both"}:
+        for spec, labels, _freq in plan["points"]:
+            for label in labels:
+                prefix = f"{spec['name']}_{label}"
                 row[prefix] = None
                 row[f"{prefix}_freq_MHz"] = None
                 row[f"{prefix}_取值方式"] = None
                 row[f"{prefix}_来源"] = None
                 row[f"{prefix}_判定"] = None
     return row
+
+
+def make_empty_summary_row(source_name: str, wafer_id: str) -> dict:
+    """兼容旧调用：按当前配置生成一行空白 Summary。"""
+    return _make_empty_summary_row(source_name, wafer_id, _build_run_plan())
 
 
 def _point_parameter_labels(point: dict) -> list[str]:
@@ -920,7 +985,8 @@ def _evaluate_spec_compare(freqs: list[float], values: list[float], plan: dict,
 
 def process_sources(files: list[snp_vfs.SnpSourceFile],
                     wafer_filter: set[str] | None = None,
-                    progress: Callable[[int, int, str], None] | None = None
+                    progress: Callable[[int, int, str], None] | None = None,
+                    plan: dict | None = None,
                     ) -> tuple[list[dict], list[dict], list[dict], list[dict],
                                list[dict], list[dict]]:
     """
@@ -928,6 +994,7 @@ def process_sources(files: list[snp_vfs.SnpSourceFile],
     spec_records, spec_failures)。
 
     wafer_filter 为 None 表示全部片号；否则只处理选中片号（含"未分组"）。
+    plan 为 _build_run_plan() 的预计算结果，批量处理时复用以减少重复计算。
     results        每个源文件一行的 Summary 数据
     details        频段重刷的逐点明细
     failures       失败文件与失败频点原因
@@ -939,19 +1006,25 @@ def process_sources(files: list[snp_vfs.SnpSourceFile],
     probe_rows: list[dict] = []
     spec_records: list[dict] = []
     spec_failures: list[dict] = []
-    spec_plan = get_spec_compare_plan() if SPEC_COMPARE_ENABLED else None
+    plan = plan or _build_run_plan()
+    spec_plan = plan["spec_plan"]
+    selections = plan["selections"]
+    probe_mode = plan["probe_mode"]
+    extreme_mode = plan["extreme_mode"]
+    analysis_mode = plan["analysis_mode"]
+    bands_by_label = plan["bands_by_label"]
 
     if wafer_filter is not None:
-        files = [f for f in files if detect_wafer_id(f.relative_path) in wafer_filter]
+        files = [f for f in files if _wafer_id_of(f) in wafer_filter]
 
     total = len(files)
     for index, entry in enumerate(files, 1):
         source_name = entry.display_path
-        wafer_id = detect_wafer_id(entry.relative_path)
+        wafer_id = _wafer_id_of(entry)
         if progress:
             progress(index, total, source_name)
 
-        row = make_empty_summary_row(source_name, wafer_id)
+        row = _make_empty_summary_row(source_name, wafer_id, plan)
 
         try:
             die_x, die_y = parse_die_coordinates(entry.filename)
@@ -967,30 +1040,30 @@ def process_sources(files: list[snp_vfs.SnpSourceFile],
             port_count = get_port_count(entry.filename)
             text = entry.read_text()
             freqs, values_by_parameter = parse_snp_text(text, port_count)
-            selections = get_s_parameter_selections()
             band_results = []
             point_results = []
 
             # 频段重刷：整段缺任一目标点即整文件失败（与原行为一致）。
-            if ANALYSIS_MODE in {"band", "both"}:
+            if analysis_mode in {"band", "both"}:
                 for label, _ in selections:
-                    for band in get_bands_for_parameter(label):
-                        band_name, start, end, step = band[0], band[1], band[2], band[3]
-                        targets = build_sample_frequencies(start, end, step)
+                    values = values_by_parameter[label]
+                    for band_name, targets, spec_lower, spec_upper in bands_by_label[label]:
                         points = [
-                            probe_point(freqs, values_by_parameter[label], target, POINT_PROBE_MODE)
+                            probe_point(freqs, values, target, probe_mode)
                             for target in targets
                         ]
-                        band_results.append((band_name, label, points, band[4], band[5]))
+                        band_results.append(
+                            (band_name, label, points, spec_lower, spec_upper)
+                        )
 
             # 指定频点重刷：每个频点独立取值，失败只影响该点，不影响其他频点。
-            if ANALYSIS_MODE in {"point", "both"}:
-                for spec in get_point_list():
-                    for label in _point_parameter_labels(spec):
+            if analysis_mode in {"point", "both"}:
+                for spec, labels, target_freq in plan["points"]:
+                    for label in labels:
                         try:
                             point = probe_point(
                                 freqs, values_by_parameter[label],
-                                spec["freq_mhz"], POINT_PROBE_MODE,
+                                target_freq, probe_mode,
                             )
                             point_results.append((spec, label, point, None))
                         except Exception as exc:
@@ -1022,8 +1095,8 @@ def process_sources(files: list[snp_vfs.SnpSourceFile],
         verdicts = []
 
         for band_name, label, points, spec_lower, spec_upper in band_results:
-            extreme = get_extreme_point(points)
-            prefix = f"{band_name}_{label}_{EXTREME_MODE}"
+            extreme = get_extreme_point(points, mode=extreme_mode)
+            prefix = f"{band_name}_{label}_{extreme_mode}"
             verdict = judge_spec(extreme.value_db, spec_lower, spec_upper)
             row[prefix] = extreme.value_db
             row[f"{prefix}_freq_MHz"] = extreme.actual_mhz
@@ -1119,9 +1192,9 @@ def process_sources(files: list[snp_vfs.SnpSourceFile],
         row["解析状态"] = "成功"
         parameter_names = ", ".join(item[0] for item in selections)
         row["备注"] = (
-            f"{port_count}端口；{parameter_names}；{EXTREME_MODE}；"
-            f"{PROBE_LABELS.get(POINT_PROBE_MODE, POINT_PROBE_MODE)}；"
-            f"模式={ANALYSIS_MODES.get(ANALYSIS_MODE, ANALYSIS_MODE)}"
+            f"{port_count}端口；{parameter_names}；{extreme_mode}；"
+            f"{PROBE_LABELS.get(probe_mode, probe_mode)}；"
+            f"模式={ANALYSIS_MODES.get(analysis_mode, analysis_mode)}"
         )
         results.append(row)
 
@@ -1202,101 +1275,315 @@ def export_excel(results: list[dict], details: list[dict], failures: list[dict],
         for worksheet in writer.book.worksheets:
             worksheet.freeze_panes = "A2"
             worksheet.auto_filter.ref = worksheet.dimensions
-            for column_cells in worksheet.columns:
-                lengths = [
-                    len(str(cell.value)) for cell in column_cells if cell.value is not None
-                ]
-                width = min(max(max(lengths, default=0) * 1.2 + 2, 12), 60)
-                worksheet.column_dimensions[column_cells[0].column_letter].width = width
+            # 列宽只采样前 200 行：以前遍历整张表的全部单元格，
+            # 上万行明细时光是算列宽就要几十秒；采样后视觉效果一致。
+            sample_rows = min(worksheet.max_row, 200)
+            widths: dict[str, int] = {}
+            for row_cells in worksheet.iter_rows(min_row=1, max_row=sample_rows):
+                for cell in row_cells:
+                    value = cell.value
+                    if value is None:
+                        continue
+                    length = len(str(value))
+                    col = cell.column_letter
+                    if length > widths.get(col, 0):
+                        widths[col] = length
+            for col, length in widths.items():
+                worksheet.column_dimensions[col].width = min(max(length * 1.2 + 2, 12), 60)
 
     logging.info("Excel 文件写入成功：%s", output_path)
 
 
-def run_analysis(paths: list[str], output_dir: Path, output_prefix: str,
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _safe_slug(text: str, fallback: str = "SNP") -> str:
+    """把组名转成安全的文件名片段。"""
+    slug = _INVALID_FILENAME_CHARS.sub("_", str(text or "")).strip(" .")
+    return slug[:48] or fallback
+
+
+def _unique_output_path(directory: Path, stem: str, used: set[str]) -> Path:
+    """生成不与已有文件/本次已分配路径冲突的输出文件名。"""
+    index = 1
+    while True:
+        name = f"{stem}.xlsx" if index == 1 else f"{stem}_{index}.xlsx"
+        candidate = Path(directory) / name
+        key = os.path.normcase(str(candidate))
+        if key not in used and not candidate.exists():
+            used.add(key)
+            return candidate
+        index += 1
+
+
+def _spec_report_from_summary(spec_plan: dict, spec_summary: list[dict] | None,
+                              failed_count: int) -> dict:
+    overall = spec_summary[0] if spec_summary else {}
+    return {
+        "enabled": True,
+        "s_param": spec_plan["label"],
+        "band": spec_plan["band_text"],
+        "extreme": spec_plan["extreme"],
+        "limit_type": spec_plan["limit_type"],
+        "old_spec": spec_plan["old_spec"],
+        "new_spec": spec_plan["new_spec"],
+        "judged": overall.get("参与判定数", 0),
+        "old_passed": overall.get("原PASS数", 0),
+        "old_yield_pct": overall.get("原良率_%"),
+        "new_passed": overall.get("新PASS数", 0),
+        "new_yield_pct": overall.get("新良率_%"),
+        "delta_pp": overall.get("良率变化_百分点"),
+        "to_fail": overall.get("PASS转FAIL数", 0),
+        "to_pass": overall.get("FAIL转PASS数", 0),
+        "failed": failed_count,
+    }
+
+
+def _aggregate_spec_reports(spec_plan: dict, group_reports: list[dict]) -> dict:
+    """把各独立文件夹的 Spec 对比结果汇总成总体结论（加权良率）。"""
+    parts = [g["spec_compare"] for g in group_reports if g.get("spec_compare")]
+    judged = sum(int(p.get("judged") or 0) for p in parts)
+    old_passed = sum(int(p.get("old_passed") or 0) for p in parts)
+    new_passed = sum(int(p.get("new_passed") or 0) for p in parts)
+    delta = (
+        round((new_passed - old_passed) / judged * 100, 3) if judged else None
+    )
+    return {
+        "enabled": True,
+        "s_param": spec_plan["label"],
+        "band": spec_plan["band_text"],
+        "extreme": spec_plan["extreme"],
+        "limit_type": spec_plan["limit_type"],
+        "old_spec": spec_plan["old_spec"],
+        "new_spec": spec_plan["new_spec"],
+        "judged": judged,
+        "old_passed": old_passed,
+        "old_yield_pct": _yield_pct(old_passed, judged),
+        "new_passed": new_passed,
+        "new_yield_pct": _yield_pct(new_passed, judged),
+        "delta_pp": delta,
+        "to_fail": sum(int(p.get("to_fail") or 0) for p in parts),
+        "to_pass": sum(int(p.get("to_pass") or 0) for p in parts),
+        "failed": sum(int(p.get("failed") or 0) for p in parts),
+        "group_count": len(parts),
+    }
+
+
+def run_analysis(paths: list[str], output_dir: Path | None = None,
+                 output_prefix: str = "SNP重测结果",
                  wafer_filter: set[str] | None = None,
                  recursive: bool = True,
-                 progress: Callable[[int, int, str], None] | None = None) -> dict:
-    """完整分析流程：加载混合数据源 → 过滤片号 → 统计 → 导出 Excel。"""
+                 progress: Callable[[int, int, str], None] | None = None,
+                 group_progress: Callable[[int, int, str, str, int, int], None] | None = None
+                 ) -> dict:
+    """
+    完整分析流程：加载数据源 → 按「直接包含 SNP 文件的文件夹」自动分组 →
+    逐组独立统计并导出 Excel → 汇总返回报告。
+
+    output_dir:
+      None       默认：每组 Excel 写入各自 SNP 所在文件夹（压缩包写在其所在目录）
+      指定目录   所有组统一写到该目录（多组时文件名带组标识，避免互相覆盖）
+
+    group_progress 回调：(组序号, 组总数, 组名, phase, 已完成文件数, 文件总数)，
+    phase 为 start / export / done / failed，用于大目录批量处理时展示进度。
+    """
+    def _notify_group(gi, total_groups, label, phase, done, count):
+        if group_progress:
+            try:
+                group_progress(gi, total_groups, label, phase, done, count)
+            except Exception:
+                pass
+
     with snp_vfs.SourceSet(paths, recursive=recursive) as source_set:
-        if not source_set.files:
+        source_errors = list(source_set.errors)
+        if not source_set.groups:
             return {
                 "status": "no_data",
                 "output_path": None,
-                "errors": source_set.errors,
-                "total": 0,
-                "success": 0,
-                "failed": 0,
+                "output_paths": [],
+                "groups": [],
+                "group_count": 0,
+                "succeeded_groups": 0,
+                "failed_groups": 0,
+                "skipped_groups": 0,
+                "errors": source_errors or ["没有找到 SNP 文件"],
+                "total": 0, "success": 0, "failed": 0,
+                "probe_count": 0, "judged": 0, "passed": 0, "yield_pct": None,
             }
 
-        results, details, failures, probe_rows, spec_records, spec_failures = (
-            process_sources(
-                source_set.files, wafer_filter=wafer_filter, progress=progress
+        plan = _build_run_plan()
+        work_units: list[tuple[snp_vfs.SnpGroup, list[snp_vfs.SnpSourceFile]]] = []
+        skipped_groups = 0
+        for group in source_set.groups:
+            files = group.files
+            if wafer_filter is not None:
+                files = [f for f in files if _wafer_id_of(f) in wafer_filter]
+            if not files:
+                skipped_groups += 1
+                continue
+            work_units.append((group, files))
+
+        if not work_units:
+            return {
+                "status": "no_data",
+                "output_path": None,
+                "output_paths": [],
+                "groups": [],
+                "group_count": 0,
+                "succeeded_groups": 0,
+                "failed_groups": 0,
+                "skipped_groups": skipped_groups,
+                "errors": source_errors + ["没有符合片号筛选条件的 SNP 文件"],
+                "total": 0, "success": 0, "failed": 0,
+                "probe_count": 0, "judged": 0, "passed": 0, "yield_pct": None,
+            }
+
+        total_files = sum(len(files) for _, files in work_units)
+        total_units = len(work_units)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        suffix = "_选中片号" if wafer_filter is not None else ""
+        prefix = str(output_prefix or "SNP重测结果").strip() or "SNP重测结果"
+        spec_plan = plan["spec_plan"]
+        override_dir = Path(output_dir) if output_dir is not None else None
+        multi_group = total_units > 1
+
+        group_reports: list[dict] = []
+        used_paths: set[str] = set()
+        overall_done = 0
+
+        for gi, (group, files) in enumerate(work_units, 1):
+            _notify_group(gi, total_units, group.label, "start", overall_done, total_files)
+            offset = overall_done
+
+            def _progress(i, total, name, offset=offset):
+                if progress:
+                    progress(offset + i, total_files, name)
+
+            results, details, failures, probe_rows, spec_records, spec_failures = (
+                process_sources(files, wafer_filter=None, progress=_progress, plan=plan)
             )
-        )
+            overall_done += len(files)
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    suffix = "_选中片号" if wafer_filter is not None else ""
-    output_path = Path(output_dir) / f"{output_prefix}{suffix}_{timestamp}.xlsx"
+            spec_summary = (
+                build_spec_compare_summary(spec_records, spec_plan)
+                if spec_plan is not None else None
+            )
 
-    spec_plan = get_spec_compare_plan() if SPEC_COMPARE_ENABLED else None
-    spec_summary = (
-        build_spec_compare_summary(spec_records, spec_plan)
-        if spec_plan is not None else None
-    )
+            if override_dir is not None:
+                target_dir = override_dir
+                stem = (
+                    f"{prefix}_{_safe_slug(group.slug)}{suffix}_{timestamp}"
+                    if multi_group
+                    else f"{prefix}{suffix}_{timestamp}"
+                )
+            else:
+                # 默认：各自 SNP 所在文件夹内生成 Excel，文件名带文件夹标识便于识别。
+                target_dir = group.output_dir
+                stem = f"{prefix}_{_safe_slug(group.slug)}{suffix}_{timestamp}"
 
-    try:
-        export_excel(
-            results, details, failures + spec_failures, probe_rows, output_path,
-            spec_summary=spec_summary,
-            spec_details=spec_records if spec_plan is not None else None,
-        )
-    except Exception as exc:
-        return {
-            "status": "export_failed",
-            "output_path": None,
-            "errors": source_set.errors + [f"Excel 写入失败：{exc}"],
-            "total": len(results),
-            "success": sum(r["解析状态"] == "成功" for r in results),
-            "failed": len(failures),
-        }
+            _notify_group(gi, total_units, group.label, "export", overall_done, total_files)
 
-    wafer_stats = build_wafer_stats(results)
-    judged = sum(row["参与判定数"] for row in wafer_stats)
-    passed = sum(row["判定PASS"] for row in wafer_stats)
+            success_count = sum(r["解析状态"] == "成功" for r in results)
+            judged = sum(1 for r in results if r.get("总体判定") in {"PASS", "FAIL"})
+            passed = sum(1 for r in results if r.get("总体判定") == "PASS")
+
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                out_path = _unique_output_path(target_dir, stem, used_paths)
+                export_excel(
+                    results, details, failures + spec_failures,
+                    probe_rows, out_path,
+                    spec_summary=spec_summary,
+                    spec_details=spec_records if spec_plan is not None else None,
+                )
+            except Exception as exc:
+                # 单个目录写失败（被占用/无权限）不拖垮其他目录，继续处理剩余组。
+                group_reports.append({
+                    "group": group.label,
+                    "kind": group.kind,
+                    "output_dir": str(target_dir),
+                    "output_path": None,
+                    "status": "export_failed",
+                    "errors": [f"Excel 写入失败：{exc}"],
+                    "total": len(results),
+                    "success": success_count,
+                    "failed": len(failures),
+                    "probe_count": len(probe_rows),
+                    "judged": judged,
+                    "passed": passed,
+                    "yield_pct": _yield_pct(passed, judged),
+                })
+                _notify_group(gi, total_units, group.label, "failed", overall_done, total_files)
+                continue
+
+            group_report = {
+                "group": group.label,
+                "kind": group.kind,
+                "output_dir": str(target_dir),
+                "output_path": str(out_path),
+                "status": "success",
+                "errors": [],
+                "total": len(results),
+                "success": success_count,
+                "failed": len(failures),
+                "probe_count": len(probe_rows),
+                "judged": judged,
+                "passed": passed,
+                "yield_pct": _yield_pct(passed, judged),
+            }
+            if spec_plan is not None:
+                group_report["spec_compare"] = _spec_report_from_summary(
+                    spec_plan, spec_summary, len(spec_failures)
+                )
+            group_reports.append(group_report)
+            _notify_group(gi, total_units, group.label, "done", overall_done, total_files)
+
+            # 及时释放本组明细，处理下一个文件夹时内存不会越积越大。
+            del results, details, failures, probe_rows, spec_records, spec_failures
+
+    succeeded = [g for g in group_reports if g["status"] == "success"]
+    failed_groups = [g for g in group_reports if g["status"] != "success"]
+    output_paths = [g["output_path"] for g in succeeded]
+
+    errors = list(source_errors)
+    for item in failed_groups:
+        errors.extend(f"{item['group']}：{message}" for message in item.get("errors", []))
+
+    total = sum(g["total"] for g in group_reports)
+    success_count = sum(g["success"] for g in group_reports)
+    failed_count = sum(g["failed"] for g in group_reports)
+    probe_count = sum(g["probe_count"] for g in group_reports)
+    judged = sum(g["judged"] for g in group_reports)
+    passed = sum(g["passed"] for g in group_reports)
+
+    if succeeded:
+        status = "success"
+    elif failed_groups:
+        status = "export_failed"
+    else:
+        status = "no_data"
 
     report = {
-        "status": "success",
-        "output_path": str(output_path),
-        "errors": source_set.errors,
-        "total": len(results),
-        "success": sum(r["解析状态"] == "成功" for r in results),
-        "failed": len(failures),
-        "probe_count": len(probe_rows),
+        "status": status,
+        "output_path": output_paths[0] if len(output_paths) == 1 else None,
+        "output_paths": output_paths,
+        "groups": group_reports,
+        "group_count": total_units,
+        "succeeded_groups": len(succeeded),
+        "failed_groups": len(failed_groups),
+        "skipped_groups": skipped_groups,
+        "errors": errors,
+        "total": total,
+        "success": success_count,
+        "failed": failed_count,
+        "probe_count": probe_count,
         "judged": judged,
         "passed": passed,
-        "yield_pct": round(passed / judged * 100, 3) if judged else None,
+        "yield_pct": _yield_pct(passed, judged),
     }
 
     if spec_plan is not None:
-        overall = spec_summary[0] if spec_summary else {}
-        report["spec_compare"] = {
-            "enabled": True,
-            "s_param": spec_plan["label"],
-            "band": spec_plan["band_text"],
-            "extreme": spec_plan["extreme"],
-            "limit_type": spec_plan["limit_type"],
-            "old_spec": spec_plan["old_spec"],
-            "new_spec": spec_plan["new_spec"],
-            "judged": overall.get("参与判定数", 0),
-            "old_passed": overall.get("原PASS数", 0),
-            "old_yield_pct": overall.get("原良率_%"),
-            "new_passed": overall.get("新PASS数", 0),
-            "new_yield_pct": overall.get("新良率_%"),
-            "delta_pp": overall.get("良率变化_百分点"),
-            "to_fail": overall.get("PASS转FAIL数", 0),
-            "to_pass": overall.get("FAIL转PASS数", 0),
-            "failed": len(spec_failures),
-        }
+        report["spec_compare"] = _aggregate_spec_reports(spec_plan, succeeded)
     return report
 
 

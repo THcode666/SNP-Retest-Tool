@@ -113,6 +113,16 @@ def run_core(name: str, prefix: str, paths: list[str], **overrides) -> dict:
                              output_prefix=prefix, recursive=True)
 
 
+def read_group_sheet(report: dict, sheet: str) -> pd.DataFrame:
+    """把各独立文件夹输出 Excel 里的同一张表拼起来看（仅用于汇总断言）。"""
+    frames = [
+        pd.read_excel(item["output_path"], sheet_name=sheet)
+        for item in report.get("groups", [])
+        if item.get("status") == "success" and item.get("output_path")
+    ]
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
 def scenario_core_upper() -> None:
     report = run_core("upper", "Spec_上限", [str(DATA)])
     check("核心：分析成功", report["status"] == "success", str(report.get("errors")))
@@ -127,32 +137,38 @@ def scenario_core_upper() -> None:
     check("核心：PASS→FAIL=0，FAIL→PASS=1",
           spec.get("to_fail") == 0 and spec.get("to_pass") == 1, str(spec))
 
-    path = report.get("output_path")
-    xls = pd.ExcelFile(path)
-    check("Excel：包含 Spec_Compare 与 Spec_Compare_Detail",
-          {"Spec_Compare", "Spec_Compare_Detail"} <= set(xls.sheet_names),
-          str(xls.sheet_names))
-    summary = pd.read_excel(path, sheet_name="Spec_Compare")
-    check("Excel：Spec_Compare 行 = 总体 + 2 个片号",
-          list(summary["范围"]) == ["总体", "WAFER01", "WAFER02"],
-          str(list(summary["范围"])))
-    overall = summary.iloc[0]
-    check("Excel：总体汇总数值正确",
-          overall["参与判定数"] == 4 and overall["原PASS数"] == 2
-          and overall["新PASS数"] == 3 and overall["原良率_%"] == 50.0
-          and overall["新良率_%"] == 75.0 and overall["良率变化_百分点"] == 25.0,
-          overall.to_dict().__str__())
-    wafer1 = summary[summary["范围"] == "WAFER01"].iloc[0]
-    wafer2 = summary[summary["范围"] == "WAFER02"].iloc[0]
+    outputs = report.get("output_paths") or []
+    check("分组：WAFER01 / WAFER02 各输出一份 Excel",
+          report.get("group_count") == 2 and len(outputs) == 2,
+          f"groups={report.get('group_count')} outputs={len(outputs)}")
+    sheet_names = [set(pd.ExcelFile(p).sheet_names) for p in outputs]
+    check("Excel：每份均包含 Spec_Compare 与 Spec_Compare_Detail",
+          all({"Spec_Compare", "Spec_Compare_Detail"} <= names for names in sheet_names),
+          str(sheet_names))
+    for item in report["groups"]:
+        frame = pd.read_excel(item["output_path"], sheet_name="Spec_Compare")
+        check(f"Excel：{item['group']} 的 Spec_Compare 为 总体 + 本片号",
+              list(frame["范围"]) == ["总体", Path(item["group"]).name],
+              str(list(frame["范围"])))
+    summary_by_wafer = {
+        Path(item["group"]).name: pd.read_excel(
+            item["output_path"], sheet_name="Spec_Compare"
+        ).iloc[0]
+        for item in report["groups"]
+    }
+    wafer1 = summary_by_wafer["WAFER01"]
+    wafer2 = summary_by_wafer["WAFER02"]
     check("Excel：WAFER01 良率 50% → 100%",
-          wafer1["原良率_%"] == 50.0 and wafer1["新良率_%"] == 100.0
+          wafer1["参与判定数"] == 2 and wafer1["原良率_%"] == 50.0
+          and wafer1["新良率_%"] == 100.0
           and wafer1["良率变化_百分点"] == 50.0, wafer1.to_dict().__str__())
     check("Excel：WAFER02 良率 50% → 50%",
-          wafer2["原良率_%"] == 50.0 and wafer2["新良率_%"] == 50.0
+          wafer2["参与判定数"] == 2 and wafer2["原良率_%"] == 50.0
+          and wafer2["新良率_%"] == 50.0
           and wafer2["良率变化_百分点"] == 0.0, wafer2.to_dict().__str__())
 
-    detail = pd.read_excel(path, sheet_name="Spec_Compare_Detail")
-    check("Excel：明细 4 行且首行为转PASS",
+    detail = read_group_sheet(report, "Spec_Compare_Detail")
+    check("Excel：明细 4 行且不跨文件夹混杂",
           len(detail) == 4, str(len(detail)))
     row = detail[detail["源文件名"].str.contains("WAFER01_site_2_1")].iloc[0]
     check("Excel：-30.75 dB 原 FAIL 新 PASS（转PASS）",
@@ -185,10 +201,13 @@ def scenario_lower_min() -> None:
 def scenario_disabled() -> None:
     report = run_core("disabled", "Spec_关闭", [str(DATA)],
                       SPEC_COMPARE_ENABLED=False)
-    sheets = pd.ExcelFile(report["output_path"]).sheet_names
+    outputs = report.get("output_paths") or []
+    sheets_ok = bool(outputs) and all(
+        "Spec_Compare" not in pd.ExcelFile(path).sheet_names for path in outputs
+    )
     check("关闭对比：不产出 Spec 工作表且无 spec_compare 字段",
-          "spec_compare" not in report
-          and "Spec_Compare" not in sheets, str(sheets))
+          "spec_compare" not in report and sheets_ok,
+          f"outputs={len(outputs)}")
 
 
 def scenario_validation() -> None:
@@ -218,9 +237,9 @@ def scenario_probe_failure() -> None:
     spec = report.get("spec_compare") or {}
     check("失败路径：对比失败 4 个且判定数为 0",
           spec.get("failed") == 4 and spec.get("judged") == 0, str(spec))
-    failed = pd.read_excel(report["output_path"], sheet_name="Failed_Files")
+    failed = read_group_sheet(report, "Failed_Files")
     reasons = failed["失败原因"].astype(str)
-    check("失败路径：Failed_Files 标注 Spec 变更对比失败",
+    check("失败路径：各文件夹 Failed_Files 标注 Spec 变更对比失败",
           reasons.str.contains("Spec 变更对比失败").sum() == 4,
           str(reasons.head(2).tolist()))
 

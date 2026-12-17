@@ -10,7 +10,9 @@ SNP 重测数据统计工具 —— 增强版图形界面。
 5. 窗口自适应屏幕大小；
 6. 心电图式 SNP 波形启动动画；
 7. 右下角署名；
-8. Spec 变更良率对比页签：按频段极值对比原/新 Spec 良率与变化。
+8. Spec 变更良率对比页签：按频段极值对比原/新 Spec 良率与变化；
+9. 自动识别根目录下所有含 SNP 的文件夹（任意层级），每个文件夹独立重刷，
+   结果 Excel 默认写入各自的 SNP 文件夹。
 
 所有控件事件只在主线程执行，处理任务放后台线程，经队列回传日志。
 """
@@ -39,7 +41,7 @@ import snp_core_pro as core
 import snp_vfs
 
 APP_NAME = "SNP 重测数据统计工具"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 # 任务栏图标归属标识，随意改名会导致系统把窗口当成另一个程序
 APP_USER_MODEL_ID = "THcode.SNPRetestTool.2"
 
@@ -562,8 +564,9 @@ class SnpGuiProApp:
         self.source_paths: list[str] = []
         self.wafer_counts: dict[str, int] = {}
         self.last_output_dir: Path | None = None
-        # 结果输出目录：默认 EXE/脚本同目录，不可写时自动退到桌面。
-        self.output_dir: Path = default_output_dir()
+        # 默认 None：每个文件夹的 Excel 直接写到各自 SNP 所在文件夹；
+        # 仅测试或特殊需要时由外部赋值覆盖为统一输出目录。
+        self.output_dir: Path | None = None
         self.controls_to_disable: list[tuple[tk.Widget, str]] = []
 
         self.input_var = tk.StringVar()
@@ -700,8 +703,8 @@ class SnpGuiProApp:
         ttk.Label(
             header,
             text=(
-                "文件夹 + zip/tar/tar.gz/tgz/7z/rar 混合加载 ｜ .s2p~.s8p 全端口 ｜ "
-                "频段重刷 + 指定频点探针 ｜ Spec 变更良率对比 ｜ Pass/Fail 与良率统计"
+                "给根目录自动识别含 SNP 的文件夹（支持任意层级） ｜ 各自独立重刷并输出到原文件夹 ｜ "
+                ".s2p~.s8p 全端口 ｜ 频段/频点/Spec 变更良率对比"
             ),
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(3, 0))
@@ -713,7 +716,11 @@ class SnpGuiProApp:
         self._build_status_section(main)
 
     def _build_source_section(self, parent):
-        frame = ttk.LabelFrame(parent, text="1. 数据源（SNP 文件 / 文件夹 / 压缩包可混合，多选）", padding=10)
+        frame = ttk.LabelFrame(
+            parent,
+            text="1. 数据源（给根目录即可自动识别所有含 SNP 的子文件夹，也支持单文件/压缩包）",
+            padding=10,
+        )
         frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
@@ -724,7 +731,7 @@ class SnpGuiProApp:
             button_bar, text="添加 SNP 文件…", command=self.add_snp_files
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
-            button_bar, text="添加文件夹…", command=self.add_folder
+            button_bar, text="添加根目录/文件夹…", command=self.add_folder
         ).pack(side="left", padx=(0, 6))
         ttk.Button(
             button_bar, text="添加压缩包…", command=self.add_archives
@@ -761,8 +768,8 @@ class SnpGuiProApp:
         ttk.Label(
             frame,
             text=(
-                "可直接选中零散的 .s2p~.s8p 文件，也可选文件夹或 .zip/.tar/.tar.gz/"
-                ".tgz/.7z/.rar（压缩包无需解压）；扫描片号后可选择只重刷部分 Wafer。"
+                "只需给一个根目录：自动递归识别其下所有含 SNP 的文件夹（如 SNP/LOT/WAFER/01），"
+                "每个文件夹独立重刷，Excel 默认写入各自的 SNP 文件夹；也支持单文件与压缩包。"
             ),
             style="Hint.TLabel",
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
@@ -1170,7 +1177,7 @@ class SnpGuiProApp:
 
     # -------------------------- 数据源操作 --------------------------
     def add_folder(self):
-        path = filedialog.askdirectory(title="选择 SNP 总文件夹", parent=self.root)
+        path = filedialog.askdirectory(title="选择 SNP 根目录（自动识别所有含 SNP 的文件夹）", parent=self.root)
         if path:
             self._add_paths([path])
 
@@ -1264,24 +1271,30 @@ class SnpGuiProApp:
         if self.running:
             return
 
-        self.status_var.set("正在扫描片号…")
+        self.status_var.set("正在扫描 SNP 文件夹与片号…")
         self.scan_button.configure(state="disabled")
         self.root.update_idletasks()
 
+        # Tk 变量只能在主线程读取，worker 里读取会抛主循环异常。
+        source_paths = list(self.source_paths)
+        recursive = self.recursive_var.get()
+
         def worker():
             try:
-                with snp_vfs.SourceSet(
-                    self.source_paths, recursive=self.recursive_var.get()
-                ) as source_set:
+                with snp_vfs.SourceSet(source_paths, recursive=recursive) as source_set:
                     counts: dict[str, int] = {}
                     for entry in source_set.files:
-                        wafer = core.detect_wafer_id(entry.relative_path)
+                        wafer = core.detect_wafer_id(entry.wafer_path)
                         counts[wafer] = counts.get(wafer, 0) + 1
                     self.event_queue.put(("wafers", {
-                        "counts": counts, "errors": source_set.errors,
+                        "counts": counts,
+                        "errors": source_set.errors,
+                        "group_count": len(source_set.groups),
                     }))
             except Exception as exc:
-                self.event_queue.put(("wafers", {"counts": {}, "errors": [str(exc)]}))
+                self.event_queue.put(("wafers", {
+                    "counts": {}, "errors": [str(exc)], "group_count": 0,
+                }))
 
         threading.Thread(target=worker, name="SNP-Wafer-Scan", daemon=True).start()
 
@@ -1705,7 +1718,10 @@ class SnpGuiProApp:
             f"模式={core.ANALYSIS_MODES.get(settings['ANALYSIS_MODE'], settings['ANALYSIS_MODE'])}，"
             f"频点 {len(settings['POINT_LIST'])} 个，取值={settings['POINT_PROBE_MODE']}"
         )
-        self._append_log(f"结果目录：{self.output_dir}")
+        if self.output_dir is None:
+            self._append_log("输出位置：各 SNP 所在文件夹（每个文件夹独立生成一份 Excel）")
+        else:
+            self._append_log(f"结果目录：{self.output_dir}")
         if settings.get("SPEC_COMPARE_ENABLED"):
             self._append_log(
                 "Spec 变更对比："
@@ -1720,7 +1736,7 @@ class SnpGuiProApp:
             self.spec_compare_result_var.set("正在计算 Spec 变更前后良率…")
         else:
             self.spec_compare_result_var.set("未启用 Spec 变更良率对比。")
-        self.status_var.set("正在分析并生成 Excel…")
+        self.status_var.set("正在扫描数据源并识别 SNP 文件夹…")
 
         # Tk 变量只能在主线程读取：在 worker 里访问 StringVar/BooleanVar 会抛
         # RuntimeError: main thread is not in main loop，整次分析直接失败。
@@ -1728,6 +1744,23 @@ class SnpGuiProApp:
         output_dir = self.output_dir
         prefix = self.output_prefix_var.get().strip() or "SNP重测结果"
         recursive = self.recursive_var.get()
+
+        def on_file_progress(i, total, name):
+            self.event_queue.put(("progress", f"[{i}/{total}] {Path(name).name}"))
+
+        def on_group_progress(index, total_groups, label, phase, done, count):
+            if total_groups > 1:
+                prefix_text = f"[文件夹 {index}/{total_groups}] {label}"
+            else:
+                prefix_text = f"[文件夹] {label}"
+            if phase == "start":
+                self.event_queue.put(("progress", f"{prefix_text} 开始处理…"))
+            elif phase == "export":
+                self.event_queue.put(("progress", f"{prefix_text} 正在写入 Excel…"))
+            elif phase == "done":
+                self.event_queue.put(("progress", f"{prefix_text} 完成"))
+            elif phase == "failed":
+                self.event_queue.put(("log", f"  ✗ {prefix_text} 输出失败"))
 
         def worker():
             try:
@@ -1738,14 +1771,14 @@ class SnpGuiProApp:
                         output_prefix=prefix,
                         wafer_filter=wafer_filter,
                         recursive=recursive,
-                        progress=lambda i, total, name: self.event_queue.put((
-                            "progress", f"[{i}/{total}] {Path(name).name}"
-                        )),
+                        progress=on_file_progress,
+                        group_progress=on_group_progress,
                     )
                 self.event_queue.put(("done", report))
             except Exception as exc:
                 self.event_queue.put(("done", {
                     "status": "export_failed", "output_path": None,
+                    "output_paths": [], "groups": [],
                     "errors": [str(exc)], "total": 0, "success": 0, "failed": 0,
                 }))
 
@@ -1805,8 +1838,10 @@ class SnpGuiProApp:
             return
 
         self.wafer_counts = counts
+        group_count = payload.get("group_count") or 0
         self._append_log(
             f"片号扫描完成：{len(counts)} 组，共 {sum(counts.values())} 个文件"
+            + (f"，来自 {group_count} 个含 SNP 的文件夹/压缩包" if group_count else "")
         )
         self.status_var.set(f"已识别 {len(counts)} 个片号，等待选择")
         selector = WaferSelector(self.root, counts)
@@ -1824,9 +1859,39 @@ class SnpGuiProApp:
             self._append_log(f"提示：{error}")
 
         if status == "success":
-            output = report.get("output_path")
-            self.last_output_dir = Path(output).parent if output else None
-            self.open_dir_button.configure(state="normal")
+            groups = report.get("groups") or []
+            succeeded_groups = [
+                g for g in groups if g.get("status") == "success"
+            ]
+            output_paths = report.get("output_paths") or [
+                g.get("output_path") for g in succeeded_groups if g.get("output_path")
+            ]
+            group_count = report.get("group_count", len(groups))
+            succeeded_count = report.get("succeeded_groups", len(succeeded_groups))
+            failed_groups = report.get("failed_groups", 0)
+
+            # 默认输出到各 SNP 文件夹时：单组直接指向该文件夹，多组指向它们共同的根目录。
+            if self.output_dir is not None:
+                self.last_output_dir = Path(self.output_dir)
+            elif succeeded_groups:
+                dirs = [
+                    Path(g["output_dir"]) for g in succeeded_groups
+                    if g.get("output_dir")
+                ]
+                if len(dirs) == 1:
+                    self.last_output_dir = dirs[0]
+                elif dirs:
+                    try:
+                        self.last_output_dir = Path(
+                            os.path.commonpath([str(d) for d in dirs])
+                        )
+                    except ValueError:
+                        self.last_output_dir = dirs[0]
+            else:
+                self.last_output_dir = None
+            self.open_dir_button.configure(
+                state="normal" if self.last_output_dir else "disabled"
+            )
 
             judged = report.get("judged") or 0
             passed = report.get("passed") or 0
@@ -1873,19 +1938,77 @@ class SnpGuiProApp:
                     "Spec 变更良率对比：" + spec_dialog.strip().replace("\n", " | ")
                 )
 
-            self.status_var.set(
-                f"完成：总数 {report['total']}，成功 {report['success']}，"
-                f"失败 {report['failed']}"
-                + (f"，良率 {yield_pct}%" if yield_pct is not None else "")
-                + spec_status
-            )
-            self._append_log(f"Excel 已生成：{output}")
-            messagebox.showinfo(
-                "处理完成",
+            self._append_log("各文件夹结果：")
+            for idx, item in enumerate(groups, 1):
+                if item.get("status") == "success":
+                    rate = item.get("yield_pct")
+                    rate_text = f"，良率 {rate}%" if rate is not None else ""
+                    self._append_log(
+                        f"  [{idx}/{len(groups)}] {item['group']}："
+                        f"文件 {item['total']}，成功 {item['success']}，失败 {item['failed']}"
+                        f"{rate_text} → {item['output_path']}"
+                    )
+                else:
+                    self._append_log(
+                        f"  [{idx}/{len(groups)}] {item['group']}：输出失败 "
+                        + "；".join(item.get("errors") or [])
+                    )
+
+            group_text = ""
+            if group_count > 1:
+                group_text = (
+                    f"\n已对 {succeeded_count}/{group_count} 个含 SNP 的文件夹独立重刷，"
+                    "每份 Excel 已写入各自 SNP 文件夹。"
+                )
+                if failed_groups:
+                    group_text += f"\n写入失败的文件夹：{failed_groups} 个（详见日志）。"
+                if 1 < len(succeeded_groups) <= 6:
+                    group_text += "".join(
+                        f"\n  · {item['group']}：{item['total']} 个文件"
+                        + (
+                            f"，良率 {item['yield_pct']}%"
+                            if item.get("yield_pct") is not None else ""
+                        )
+                        for item in succeeded_groups
+                    )
+                location_text = (
+                    f"\n\n输出位置：{self.last_output_dir}\n（各 SNP 文件夹内）"
+                )
+            elif len(succeeded_groups) == 1:
+                location_text = f"\n\n{output_paths[0]}"
+            else:
+                location_text = ""
+
+            if group_count > 1:
+                status_text = (
+                    f"完成：{succeeded_count}/{group_count} 个文件夹独立输出；"
+                    f"总数 {report['total']}，成功 {report['success']}，"
+                    f"失败 {report['failed']}"
+                    + (f"，良率 {yield_pct}%" if yield_pct is not None else "")
+                    + spec_status
+                )
+            else:
+                status_text = (
+                    f"完成：总数 {report['total']}，成功 {report['success']}，"
+                    f"失败 {report['failed']}"
+                    + (f"，良率 {yield_pct}%" if yield_pct is not None else "")
+                    + spec_status
+                )
+            self.status_var.set(status_text)
+            if output_paths:
+                self._append_log("Excel 已生成：" + " | ".join(output_paths))
+
+            message = (
                 f"总数 {report['total']}，成功 {report['success']}，"
-                f"失败 {report['failed']}{yield_text}{probe_text}{spec_dialog}\n\n{output}",
-                parent=self.root,
+                f"失败 {report['failed']}{yield_text}{probe_text}"
+                f"{group_text}{spec_dialog}{location_text}"
             )
+            if failed_groups:
+                messagebox.showwarning(
+                    "处理完成（部分文件夹写入失败）", message, parent=self.root
+                )
+            else:
+                messagebox.showinfo("处理完成", message, parent=self.root)
         elif status == "no_data":
             errors = report.get("errors") or []
             detail = "\n".join(errors[:6])
@@ -1895,8 +2018,10 @@ class SnpGuiProApp:
                 self._append_log(f"  · {error}")
             messagebox.showwarning(
                 "没有找到可处理的 SNP 文件",
-                "所选数据源里没有解析到 SNP 文件。\n"
-                "请确认选中的是 .s2p~.s8p 文件、包含它们的文件夹，或支持的压缩包。"
+                "所选路径下没有找到可解析的 SNP 文件。\n"
+                "请确认给的是包含 .s2p~.s8p 的根目录（支持任意层级子文件夹）、\n"
+                "选中的是 SNP 文件，或支持 .zip/.tar/.tar.gz/.tgz/.7z/.rar 压缩包；\n"
+                "并确认「递归扫描子目录/包内路径」已勾选。"
                 + (f"\n\n具体原因：\n{detail}" if detail else ""),
                 parent=self.root,
             )
@@ -1922,10 +2047,11 @@ class SnpGuiProApp:
     def open_output_folder(self):
         if self.last_output_dir and self.last_output_dir.exists():
             self._open_path(self.last_output_dir)
-        elif self.output_dir.exists():
+        elif self.output_dir is not None and self.output_dir.exists():
             self._open_path(self.output_dir)
         elif self.source_paths:
-            self._open_path(Path(self.source_paths[0]))
+            target = Path(self.source_paths[0])
+            self._open_path(target if target.is_dir() else target.parent)
 
     @staticmethod
     def _open_path(path: Path):
@@ -2054,6 +2180,36 @@ def run_selftest(argv: list[str]) -> int:
         lines.append(str(text))
         print(text)
 
+    base_sheets = {"Wafer_Summary", "Summary", "Detail_Sampled", "Failed_Files"}
+
+    def inspect_outputs(tag: str, report: dict, required: set[str]) -> bool:
+        """检查一份或多份输出 Excel（自动分组后每个 SNP 文件夹各有一份）。"""
+        outputs = report.get("output_paths") or (
+            [report["output_path"]] if report.get("output_path") else []
+        )
+        emit(
+            f"{tag}分组   ：{report.get('group_count', 0)} 个，成功 "
+            f"{report.get('succeeded_groups', 0)}，失败 {report.get('failed_groups', 0)}，"
+            f"文件数 {report.get('total', 0)}"
+        )
+        if not outputs:
+            return False
+        import openpyxl
+        all_ok = report.get("status") == "success"
+        for out in outputs[:10]:
+            if not Path(out).is_file():
+                all_ok = False
+                continue
+            workbook = openpyxl.load_workbook(out, read_only=True)
+            sheets = workbook.sheetnames
+            workbook.close()
+            emit(f"{tag}Excel    ：{Path(out).parent} / {Path(out).name} → {sheets}")
+            if not required <= set(sheets):
+                all_ok = False
+        if len(outputs) > 10:
+            emit(f"{tag}（其余 {len(outputs) - 10} 份 Excel 已生成，省略明细）")
+        return all_ok
+
     ok = False
     try:
         emit(f"时间       ：{datetime.now():%Y-%m-%d %H:%M:%S}")
@@ -2061,7 +2217,7 @@ def run_selftest(argv: list[str]) -> int:
         emit(f"frozen     ：{getattr(sys, 'frozen', False)}")
         emit(f"数据源     ：{target}")
         emit(f"7z.exe     ：{snp_vfs.find_7z()}")
-        emit(f"输出目录   ：{app_dir()}")
+        emit(f"输出目录   ：{app_dir()}（自检统一写到这里，不改动原始 SNP 文件夹）")
 
         core.validate_configuration()
         report = core.run_analysis(
@@ -2074,13 +2230,7 @@ def run_selftest(argv: list[str]) -> int:
             for error in report["errors"][:10]:
                 emit(f"  错误提示：{error}")
 
-        output = report.get("output_path")
-        if output and Path(output).is_file():
-            import openpyxl
-            workbook = openpyxl.load_workbook(output, read_only=True)
-            emit(f"Excel 工作表：{workbook.sheetnames}")
-            workbook.close()
-            ok = report.get("status") == "success"
+        ok = inspect_outputs("自检", report, base_sheets)
 
         # Spec 变更良率对比自检：按模块默认对比配置（S31 / 3800-4200 / 步进 10 / 原 -32 / 新 -30）
         core.SPEC_COMPARE_ENABLED = True
@@ -2097,15 +2247,11 @@ def run_selftest(argv: list[str]) -> int:
                 f"新 {spec.get('new_spec'):g} dB 良率 {spec.get('new_yield_pct')}%"
                 f"（变化 {spec.get('delta_pp')} 百分点，对比失败 {spec.get('failed')}）"
             )
-            spec_output = spec_report.get("output_path")
-            if spec_output and Path(spec_output).is_file():
-                import openpyxl
-                workbook = openpyxl.load_workbook(spec_output, read_only=True)
-                emit(f"Spec 工作表：{workbook.sheetnames}")
-                spec_ok = {"Spec_Compare", "Spec_Compare_Detail"} <= set(
-                    workbook.sheetnames
-                )
-                workbook.close()
+            spec_ok = inspect_outputs(
+                "Spec 自检",
+                spec_report,
+                base_sheets | {"Spec_Compare", "Spec_Compare_Detail"},
+            )
         else:
             emit(
                 "Spec 对比  ：未执行（"
