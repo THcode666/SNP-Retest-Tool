@@ -4,7 +4,8 @@
 
 自研 Touchstone 解析器，**不依赖 scikit-rf**；支持 .s2p ~ .s8p 全端口；
 可免解压直接读取 zip / tar / tar.gz / tgz / 7z / rar 压缩包；
-提供「频段重刷」与「指定频点重刷」两种并列分析模式，输出带 Pass/Fail 判定与良率统计的 Excel。
+提供「频段重刷」「指定频点重刷」两种并列分析模式，以及「Spec 变更良率对比」what-if 分析，
+输出带 Pass/Fail 判定与良率统计的 Excel。
 
 ---
 
@@ -53,6 +54,21 @@
 - 文件总体判定：任一判定项 FAIL 即为 FAIL
 - 良率 = 判定 PASS 数 ÷ 参与判定数，按片号统计
 
+### Spec 变更良率对比（what-if，v2.2 新增）
+
+用于评估「卡控收紧/放宽后良率会怎么变」，在界面第 3 个页签「Spec 变更良率对比」中启用：
+
+- 可配置参与对比的 S 参数、频段范围与步进（默认 `S31`、`3800–4200 MHz`、步进 `10 MHz`）
+- 极值方式：`max` 取频段内最大值 / `min` 取最小值
+- 卡控方向：`upper` 上限（值 ≤ Spec 才 PASS）/ `lower` 下限（值 ≥ Spec 才 PASS）
+- 原 Spec 与新 Spec 卡控值（默认 `-32 dB → -30 dB`），单位 dB
+- 对同一批 die 的频段极值分别按原/新 Spec 判定，输出：
+  - 原 Spec 良率、新 Spec 良率、良率变化（百分点）
+  - 总体及分片号汇总、逐文件明细（极值、极值频率、原/新判定、变化类型）
+- 变化类型：`保持PASS` / `保持FAIL` / `转FAIL`（PASS→FAIL）/ `转PASS`（FAIL→PASS）
+- 取值方式沿用上方「取值预设 / 最近邻容差」，启用后 Excel 追加 `Spec_Compare` 与 `Spec_Compare_Detail` 两张表
+- 未勾选启用时不执行、不改变原有输出结构
+
 ### Excel 输出
 
 | 工作表 | 内容 |
@@ -61,7 +77,9 @@
 | `Summary` | 每个源文件一行，含频段与频点结果、总体判定 |
 | `Detail_Sampled` | 频段重刷逐点明细 |
 | `Point_Probe` | 指定频点重刷逐点明细（可切换为并入 `Summary`） |
-| `Failed_Files` | 失败文件与失败频点原因 |
+| `Failed_Files` | 失败文件与失败频点原因（含 Spec 对比失败原因） |
+| `Spec_Compare` | Spec 变更良率对比汇总：总体 + 分片号的原/新良率、变化百分点、PASS↔FAIL 翻转数（仅启用对比时输出） |
+| `Spec_Compare_Detail` | Spec 变更对比逐文件明细：极值、极值频率、原/新 Spec、原/新判定、变化（仅启用对比时输出） |
 
 ---
 
@@ -97,7 +115,8 @@ build_pro.bat
 EXE 无控制台窗口，出问题时默认看不到任何报错。为此内置了两条排查通道：
 
 ```bat
-:: 1) 自检：不开界面，直接跑一次完整分析并写日志（验证内置 7z 与 Excel 依赖）
+:: 1) 自检：不开界面，直接跑一次完整分析并写日志（验证内置 7z 与 Excel 依赖，
+::    同时按默认对比配置跑一遍 Spec 变更良率对比并核对两张 Spec 工作表）
 SNP重测工具_增强版.exe --selftest "D:\数据\某片"
 
 :: 2) 崩溃日志：任何未捕获异常都会追加写入 EXE 同目录的 snp_crash.log
@@ -108,6 +127,7 @@ SNP重测工具_增强版.exe --selftest "D:\数据\某片"
 ```bat
 python make_mock_snp.py       :: 生成模拟 SNP（示例数据 / 示例数据_异常）
 python 验证_功能回归.py        :: 28 项回归：单文件、压缩包、判定、取值方式、GUI 全链路
+python 验证_Spec变更对比.py    :: 34 项验证：Spec 对比核心统计、Excel、校验、失败路径、GUI 全链路
 ```
 
 > 示例数据全部由程序合成，不含任何真实测试信息。
@@ -118,11 +138,12 @@ python 验证_功能回归.py        :: 28 项回归：单文件、压缩包、�
 
 ```
 snp_gui_pro.py      图形界面：配置面板、频点清单、片号选择、启动动画、崩溃日志、--selftest
-snp_core_pro.py     核心：Touchstone 解析、频点探测、Pass/Fail、Excel 导出
+snp_core_pro.py     核心：Touchstone 解析、频点探测、Pass/Fail、Spec 变更对比、Excel 导出
 snp_vfs.py          数据接入：单文件 / 文件夹 / 各格式压缩包的统一读取
 make_icon.py        图标生成：SNP 波形 + 扳手，逐尺寸渲染多尺寸 ICO
 make_mock_snp.py    生成模拟 SNP 样例数据
 验证_功能回归.py     28 项功能回归自检
+验证_Spec变更对比.py 34 项 Spec 变更良率对比验证（自动生成专用模拟数据）
 build_pro.bat       Windows 一键打包脚本
 tools/              内置的 7-Zip（LGPL，仅用于读取 7z / rar）
 示例数据/           合格片、混良率片、GB18030 文件
@@ -137,6 +158,7 @@ tools/              内置的 7-Zip（LGPL，仅用于读取 7z / rar）
 - **五端口产品端口定义**：PORT 1 = Band1 TX、PORT 2 = Band1 RX、PORT 3 = Band3 TX、PORT 4 = Band3 RX、PORT 5 = ANT
 - **die 坐标**：从源文件名按 `_` 分割的第 3、4 个字段读取，例如 `product_A_12_-3_test.s5p` → die_x=12, die_y=-3
 - **频点清单批量维护**：支持从剪贴板批量粘贴（列顺序：名称, 频点MHz, S参数, Spec下限, Spec上限）、CSV 导入导出
+- **Spec 变更良率对比**：在「Spec 变更良率对比」页签勾选启用，填写 S 参数、频段起止/步进、极值方式、卡控方向及原/新 Spec；结果写入 Excel 的 `Spec_Compare`（总体+分片号）与 `Spec_Compare_Detail`（逐文件）
 - **界面署名**：右下角显示 `Auther：Morris Hou`，改 `snp_gui_pro.py` 的 `AUTHOR` 常量或用环境变量 `SNP_AUTHOR` 覆盖
 
 更详细的说明见 `使用说明_增强版.txt`。

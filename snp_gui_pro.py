@@ -9,7 +9,8 @@ SNP 重测数据统计工具 —— 增强版图形界面。
 4. Point Probe 三种取值模式（精确/最近邻/插值），标记值来源；
 5. 窗口自适应屏幕大小；
 6. 心电图式 SNP 波形启动动画；
-7. 右下角署名。
+7. 右下角署名；
+8. Spec 变更良率对比页签：按频段极值对比原/新 Spec 良率与变化。
 
 所有控件事件只在主线程执行，处理任务放后台线程，经队列回传日志。
 """
@@ -38,7 +39,7 @@ import snp_core_pro as core
 import snp_vfs
 
 APP_NAME = "SNP 重测数据统计工具"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.2.0"
 # 任务栏图标归属标识，随意改名会导致系统把窗口当成另一个程序
 APP_USER_MODEL_ID = "THcode.SNPRetestTool.2"
 
@@ -593,6 +594,20 @@ class SnpGuiProApp:
         }
         self.point_rows: list[dict] = [dict(r) for r in DEFAULT_POINT_ROWS]
 
+        # Spec 变更良率对比（what-if）：默认关闭，不影响原有分析流程。
+        self.spec_compare_enabled_var = tk.BooleanVar(value=False)
+        self.spec_compare_param_var = tk.StringVar(value="S31")
+        self.spec_compare_start_var = tk.StringVar(value="3800")
+        self.spec_compare_end_var = tk.StringVar(value="4200")
+        self.spec_compare_step_var = tk.StringVar(value="10")
+        self.spec_compare_extreme_var = tk.StringVar(value="max")
+        self.spec_compare_limit_var = tk.StringVar(value="upper")
+        self.spec_compare_old_var = tk.StringVar(value="-32")
+        self.spec_compare_new_var = tk.StringVar(value="-30")
+        self.spec_compare_result_var = tk.StringVar(
+            value="勾选启用并开始处理后，这里显示原/新 Spec 的良率对比结果。"
+        )
+
         self.font_scale = 1.0
         self.base_width = 1200
         self.named_fonts: dict[str, tuple[str, int, str]] = {}
@@ -686,7 +701,7 @@ class SnpGuiProApp:
             header,
             text=(
                 "文件夹 + zip/tar/tar.gz/tgz/7z/rar 混合加载 ｜ .s2p~.s8p 全端口 ｜ "
-                "频段重刷 + 指定频点探针 ｜ Wafer 片号重刷 ｜ Pass/Fail 与良率统计"
+                "频段重刷 + 指定频点探针 ｜ Spec 变更良率对比 ｜ Pass/Fail 与良率统计"
             ),
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(3, 0))
@@ -852,11 +867,14 @@ class SnpGuiProApp:
 
         band_tab = ttk.Frame(self.config_notebook, padding=6)
         point_tab = ttk.Frame(self.config_notebook, padding=6)
+        spec_tab = ttk.Frame(self.config_notebook, padding=6)
         self.config_notebook.add(band_tab, text=" 频段重刷配置 ")
         self.config_notebook.add(point_tab, text=" 频点清单 Point Probe ")
+        self.config_notebook.add(spec_tab, text=" Spec 变更良率对比 ")
 
         self._build_band_tab(band_tab)
         self._build_point_tab(point_tab)
+        self._build_spec_compare_tab(spec_tab)
 
     def _build_band_tab(self, parent):
         parent.columnconfigure(0, weight=1)
@@ -969,6 +987,147 @@ class SnpGuiProApp:
             btn = ttk.Button(ops, text=text, command=command)
             btn.pack(side="left", padx=(0, 6))
             self.controls_to_disable.append((btn, "normal"))
+
+    def _build_spec_compare_tab(self, parent):
+        """Spec 变更良率对比：同一频段极值分别按原/新 Spec 判定并对比良率。"""
+        parent.columnconfigure(0, weight=1)
+
+        ttk.Label(
+            parent,
+            text=(
+                "按频段逐点取极值后，分别用原 Spec 与新 Spec 判定同一批 die，"
+                "输出两者良率及变化。取值方式沿用上方「取值预设 / 最近邻容差」。"
+            ),
+            style="Hint.TLabel",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 6))
+
+        self.spec_compare_check = ttk.Checkbutton(
+            parent,
+            text="启用 Spec 变更良率对比（结果写入 Spec_Compare 工作表）",
+            variable=self.spec_compare_enabled_var,
+        )
+        self.spec_compare_check.grid(row=1, column=0, sticky="w", pady=(0, 8))
+
+        fields = ttk.Frame(parent)
+        fields.grid(row=2, column=0, sticky="w")
+
+        # 第一行：S 参数 + 频段范围与步进
+        ttk.Label(fields, text="S 参数：").grid(row=0, column=0, sticky="w")
+        self.spec_compare_param_combo = ttk.Combobox(
+            fields, textvariable=self.spec_compare_param_var,
+            values=self._parameter_labels(), state="readonly", width=8,
+        )
+        self.spec_compare_param_combo.grid(row=0, column=1, sticky="w", padx=(0, 14))
+
+        ttk.Label(fields, text="起始 MHz：").grid(row=0, column=2, sticky="w")
+        self.spec_compare_start_entry = ttk.Entry(
+            fields, textvariable=self.spec_compare_start_var, width=9
+        )
+        self.spec_compare_start_entry.grid(row=0, column=3, sticky="w", padx=(0, 14))
+
+        ttk.Label(fields, text="结束 MHz：").grid(row=0, column=4, sticky="w")
+        self.spec_compare_end_entry = ttk.Entry(
+            fields, textvariable=self.spec_compare_end_var, width=9
+        )
+        self.spec_compare_end_entry.grid(row=0, column=5, sticky="w", padx=(0, 14))
+
+        ttk.Label(fields, text="步进 MHz：").grid(row=0, column=6, sticky="w")
+        self.spec_compare_step_entry = ttk.Entry(
+            fields, textvariable=self.spec_compare_step_var, width=9
+        )
+        self.spec_compare_step_entry.grid(row=0, column=7, sticky="w")
+
+        # 第二行：极值方式 + 卡控方向 + 原/新 Spec
+        ttk.Label(fields, text="极值方式：").grid(
+            row=1, column=0, sticky="w", pady=(8, 0)
+        )
+        self.spec_compare_extreme_combo = ttk.Combobox(
+            fields, textvariable=self.spec_compare_extreme_var,
+            values=("max", "min"), state="readonly", width=8,
+        )
+        self.spec_compare_extreme_combo.grid(
+            row=1, column=1, sticky="w", padx=(0, 14), pady=(8, 0)
+        )
+
+        ttk.Label(fields, text="卡控方向：").grid(
+            row=1, column=2, sticky="w", pady=(8, 0)
+        )
+        self.spec_compare_limit_combo = ttk.Combobox(
+            fields, textvariable=self.spec_compare_limit_var,
+            values=("upper", "lower"), state="readonly", width=8,
+        )
+        self.spec_compare_limit_combo.grid(
+            row=1, column=3, sticky="w", padx=(0, 14), pady=(8, 0)
+        )
+
+        ttk.Label(fields, text="原 Spec(dB)：").grid(
+            row=1, column=4, sticky="w", pady=(8, 0)
+        )
+        self.spec_compare_old_entry = ttk.Entry(
+            fields, textvariable=self.spec_compare_old_var, width=9
+        )
+        self.spec_compare_old_entry.grid(
+            row=1, column=5, sticky="w", padx=(0, 14), pady=(8, 0)
+        )
+
+        ttk.Label(fields, text="新 Spec(dB)：").grid(
+            row=1, column=6, sticky="w", pady=(8, 0)
+        )
+        self.spec_compare_new_entry = ttk.Entry(
+            fields, textvariable=self.spec_compare_new_var, width=9
+        )
+        self.spec_compare_new_entry.grid(
+            row=1, column=7, sticky="w", pady=(8, 0)
+        )
+
+        ttk.Label(
+            parent,
+            text=(
+                "极值：max=频段内最大值　min=频段内最小值；"
+                "卡控：upper=≤ 上限（如最大值不得超过上限）　lower=≥ 下限（如最小值不得低于下限）。"
+            ),
+            style="Hint.TLabel",
+        ).grid(row=3, column=0, sticky="w", pady=(8, 0))
+
+        self.spec_compare_result_label = ttk.Label(
+            parent,
+            textvariable=self.spec_compare_result_var,
+            style="Status.TLabel",
+            justify="left",
+            wraplength=860,
+        )
+        self.spec_compare_result_label.grid(row=4, column=0, sticky="w", pady=(8, 0))
+
+        self.controls_to_disable.extend([
+            (self.spec_compare_check, "normal"),
+            (self.spec_compare_param_combo, "readonly"),
+            (self.spec_compare_extreme_combo, "readonly"),
+            (self.spec_compare_limit_combo, "readonly"),
+            (self.spec_compare_start_entry, "normal"),
+            (self.spec_compare_end_entry, "normal"),
+            (self.spec_compare_step_entry, "normal"),
+            (self.spec_compare_old_entry, "normal"),
+            (self.spec_compare_new_entry, "normal"),
+        ])
+
+    def _parameter_labels(self) -> tuple[str, ...]:
+        """当前已配置频段的 S 参数标签（去重、保持界面顺序）。"""
+        labels: list[str] = []
+        for row in self.parameter_rows:
+            label = str(row.get("parameter", "")).strip().upper()
+            if label and label not in labels:
+                labels.append(label)
+        return tuple(labels)
+
+    def _refresh_spec_param_values(self):
+        """频段表变化后同步 Spec 对比的 S 参数候选项。"""
+        if not hasattr(self, "spec_compare_param_combo"):
+            return
+        labels = self._parameter_labels()
+        self.spec_compare_param_combo.configure(values=labels)
+        current = self.spec_compare_param_var.get().strip().upper()
+        if current not in labels:
+            self.spec_compare_param_var.set(labels[0] if labels else "")
 
     def _build_log_section(self, parent):
         frame = ttk.LabelFrame(parent, text="4. 运行日志", padding=8)
@@ -1139,6 +1298,7 @@ class SnpGuiProApp:
         if children and select_index is not None:
             index = min(select_index, len(children) - 1)
             self.param_tree.selection_set(children[index])
+        self._refresh_spec_param_values()
 
     def _on_parameter_selected(self, _event=None):
         selected = self.param_tree.selection()
@@ -1508,6 +1668,15 @@ class SnpGuiProApp:
             "POINT_LIST": point_list,
             "POINT_OUTPUT_MODE": self.point_output_var.get(),
             "NEAREST_TOLERANCE_MHZ": self.nearest_tol_var.get(),
+            "SPEC_COMPARE_ENABLED": bool(self.spec_compare_enabled_var.get()),
+            "SPEC_COMPARE_S_PARAM": self.spec_compare_param_var.get().strip().upper(),
+            "SPEC_COMPARE_START_MHZ": self.spec_compare_start_var.get().strip(),
+            "SPEC_COMPARE_END_MHZ": self.spec_compare_end_var.get().strip(),
+            "SPEC_COMPARE_STEP_MHZ": self.spec_compare_step_var.get().strip(),
+            "SPEC_COMPARE_EXTREME": self.spec_compare_extreme_var.get().strip(),
+            "SPEC_COMPARE_LIMIT_TYPE": self.spec_compare_limit_var.get().strip(),
+            "SPEC_COMPARE_OLD_SPEC_DB": self.spec_compare_old_var.get().strip(),
+            "SPEC_COMPARE_NEW_SPEC_DB": self.spec_compare_new_var.get().strip(),
         }
 
     def start_processing(self, wafer_filter: set[str] | None = None):
@@ -1537,6 +1706,20 @@ class SnpGuiProApp:
             f"频点 {len(settings['POINT_LIST'])} 个，取值={settings['POINT_PROBE_MODE']}"
         )
         self._append_log(f"结果目录：{self.output_dir}")
+        if settings.get("SPEC_COMPARE_ENABLED"):
+            self._append_log(
+                "Spec 变更对比："
+                f"{settings['SPEC_COMPARE_S_PARAM']} "
+                f"{settings['SPEC_COMPARE_START_MHZ']}~{settings['SPEC_COMPARE_END_MHZ']} MHz "
+                f"步进 {settings['SPEC_COMPARE_STEP_MHZ']} / "
+                f"极值 {settings['SPEC_COMPARE_EXTREME']} / "
+                f"卡控 {settings['SPEC_COMPARE_LIMIT_TYPE']} / "
+                f"原 {settings['SPEC_COMPARE_OLD_SPEC_DB']} dB → "
+                f"新 {settings['SPEC_COMPARE_NEW_SPEC_DB']} dB"
+            )
+            self.spec_compare_result_var.set("正在计算 Spec 变更前后良率…")
+        else:
+            self.spec_compare_result_var.set("未启用 Spec 变更良率对比。")
         self.status_var.set("正在分析并生成 Excel…")
 
         # Tk 变量只能在主线程读取：在 worker 里访问 StringVar/BooleanVar 会抛
@@ -1655,16 +1838,52 @@ class SnpGuiProApp:
                 f"\n频点记录：{report['probe_count']} 条"
                 if report.get("probe_count") else ""
             )
+
+            spec = report.get("spec_compare")
+            spec_dialog = ""
+            spec_status = ""
+            if spec:
+                old_y = spec.get("old_yield_pct")
+                new_y = spec.get("new_yield_pct")
+                delta = spec.get("delta_pp")
+                if spec.get("judged"):
+                    sign = "+" if delta is not None and delta > 0 else ""
+                    spec_dialog = (
+                        f"\n\nSpec 变更良率（{spec['s_param']} {spec['band']}，"
+                        f"{core.EXTREME_LABELS.get(spec['extreme'], spec['extreme'])}，"
+                        f"{core.LIMIT_LABELS.get(spec['limit_type'], spec['limit_type'])}）："
+                        f"\n  原 Spec {spec['old_spec']:g} dB：{spec['old_passed']}/{spec['judged']} = {old_y}%"
+                        f"\n  新 Spec {spec['new_spec']:g} dB：{spec['new_passed']}/{spec['judged']} = {new_y}%"
+                        f"\n  良率变化：{sign}{delta} 百分点"
+                        f"（PASS→FAIL {spec['to_fail']}，FAIL→PASS {spec['to_pass']}）"
+                    )
+                    spec_status = f"，原 Spec 良率 {old_y}% → 新 Spec 良率 {new_y}%"
+                    self.spec_compare_result_var.set(
+                        f"原 Spec {spec['old_spec']:g} dB：{spec['old_passed']}/{spec['judged']} = {old_y}%"
+                        f"　→　新 Spec {spec['new_spec']:g} dB：{spec['new_passed']}/{spec['judged']} = {new_y}%"
+                        f"　｜　良率变化：{sign}{delta} 百分点"
+                        f"（PASS→FAIL {spec['to_fail']}，FAIL→PASS {spec['to_pass']}）"
+                    )
+                else:
+                    spec_dialog = "\n\nSpec 变更对比：没有可判定的文件（详见 Failed_Files）"
+                    self.spec_compare_result_var.set(spec_dialog.strip())
+                if spec.get("failed"):
+                    spec_dialog += f"\n  对比失败文件：{spec['failed']} 个"
+                self._append_log(
+                    "Spec 变更良率对比：" + spec_dialog.strip().replace("\n", " | ")
+                )
+
             self.status_var.set(
                 f"完成：总数 {report['total']}，成功 {report['success']}，"
                 f"失败 {report['failed']}"
                 + (f"，良率 {yield_pct}%" if yield_pct is not None else "")
+                + spec_status
             )
             self._append_log(f"Excel 已生成：{output}")
             messagebox.showinfo(
                 "处理完成",
                 f"总数 {report['total']}，成功 {report['success']}，"
-                f"失败 {report['failed']}{yield_text}{probe_text}\n\n{output}",
+                f"失败 {report['failed']}{yield_text}{probe_text}{spec_dialog}\n\n{output}",
                 parent=self.root,
             )
         elif status == "no_data":
@@ -1683,6 +1902,8 @@ class SnpGuiProApp:
             )
         else:
             self.status_var.set("处理失败")
+            if self.spec_compare_enabled_var.get():
+                self.spec_compare_result_var.set("处理失败，未生成 Spec 对比结果（详见日志）。")
             messagebox.showerror(
                 "处理失败", "\n".join(report.get("errors", ["未知错误"]))[:600],
                 parent=self.root,
@@ -1860,6 +2081,38 @@ def run_selftest(argv: list[str]) -> int:
             emit(f"Excel 工作表：{workbook.sheetnames}")
             workbook.close()
             ok = report.get("status") == "success"
+
+        # Spec 变更良率对比自检：按模块默认对比配置（S31 / 3800-4200 / 步进 10 / 原 -32 / 新 -30）
+        core.SPEC_COMPARE_ENABLED = True
+        spec_report = core.run_analysis(
+            paths=[target], output_dir=app_dir(),
+            output_prefix="自检Spec", recursive=True,
+        )
+        spec = spec_report.get("spec_compare")
+        spec_ok = False
+        if spec_report.get("status") == "success" and spec:
+            emit(
+                f"Spec 对比  ：{spec.get('s_param')} {spec.get('band')} "
+                f"原 {spec.get('old_spec'):g} dB 良率 {spec.get('old_yield_pct')}% → "
+                f"新 {spec.get('new_spec'):g} dB 良率 {spec.get('new_yield_pct')}%"
+                f"（变化 {spec.get('delta_pp')} 百分点，对比失败 {spec.get('failed')}）"
+            )
+            spec_output = spec_report.get("output_path")
+            if spec_output and Path(spec_output).is_file():
+                import openpyxl
+                workbook = openpyxl.load_workbook(spec_output, read_only=True)
+                emit(f"Spec 工作表：{workbook.sheetnames}")
+                spec_ok = {"Spec_Compare", "Spec_Compare_Detail"} <= set(
+                    workbook.sheetnames
+                )
+                workbook.close()
+        else:
+            emit(
+                "Spec 对比  ：未执行（"
+                + "; ".join(spec_report.get("errors", [])[:3])
+                + "）"
+            )
+        ok = ok and spec_ok
         emit("结论       ：" + ("通过" if ok else "未通过"))
     except Exception:
         emit("自检异常：\n" + traceback.format_exc())
