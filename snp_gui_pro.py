@@ -12,7 +12,9 @@ SNP 重测数据统计工具 —— 增强版图形界面。
 7. 右下角署名；
 8. Spec 变更良率对比页签：按频段极值对比原/新 Spec 良率与变化；
 9. 自动识别根目录下所有含 SNP 的文件夹（任意层级），每个文件夹独立重刷，
-   结果 Excel 默认写入各自的 SNP 文件夹。
+   结果 Excel 默认写入各自的 SNP 文件夹；
+10. 独立「dBINT / 群时延」模块：dBINT 滑窗均值极值与滤波器群时延重刷，
+    与正常 SNP 重刷分开配置、分开运行、分开输出 Excel。
 
 所有控件事件只在主线程执行，处理任务放后台线程，经队列回传日志。
 """
@@ -38,10 +40,11 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import snp_core_pro as core
+import snp_ext_pro as ext_core
 import snp_vfs
 
 APP_NAME = "SNP 重测数据统计工具"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 # 任务栏图标归属标识，随意改名会导致系统把窗口当成另一个程序
 APP_USER_MODEL_ID = "THcode.SNPRetestTool.2"
 
@@ -60,6 +63,9 @@ DEFAULT_PARAMETER_ROWS = [
 DEFAULT_POINT_ROWS = [
     {"name": "F1", "freq_mhz": "4000", "s_params": "", "spec_lower": "", "spec_upper": ""},
 ]
+
+DEFAULT_DBINT_ROWS = [dict(row) for row in ext_core.DEFAULT_DBINT_ROWS]
+DEFAULT_GD_ROWS = [dict(row) for row in ext_core.DEFAULT_GD_ROWS]
 
 PARAMETER_PATTERN = re.compile(r"^S([1-8])([1-8])$")
 
@@ -597,6 +603,32 @@ class SnpGuiProApp:
         }
         self.point_rows: list[dict] = [dict(r) for r in DEFAULT_POINT_ROWS]
 
+        # 扩展模块（dBINT / 群时延）：与正常 SNP 重刷分开配置、分开输出。
+        self.dbint_rows: list[dict] = [dict(r) for r in DEFAULT_DBINT_ROWS]
+        self.gd_rows: list[dict] = [dict(r) for r in DEFAULT_GD_ROWS]
+        self.dbint_editor_vars = {
+            "name": tk.StringVar(),
+            "s_param": tk.StringVar(),
+            "start_mhz": tk.StringVar(),
+            "end_mhz": tk.StringVar(),
+            "window_mhz": tk.StringVar(),
+            "extreme": tk.StringVar(value="max"),
+            "spec_lower": tk.StringVar(),
+            "spec_upper": tk.StringVar(),
+        }
+        self.gd_editor_vars = {
+            "name": tk.StringVar(),
+            "s_param": tk.StringVar(),
+            "start_mhz": tk.StringVar(),
+            "end_mhz": tk.StringVar(),
+            "stat": tk.StringVar(value="max"),
+            "spec_lower": tk.StringVar(),
+            "spec_upper": tk.StringVar(),
+        }
+        self.ext_dbint_enabled_var = tk.BooleanVar(value=True)
+        self.ext_gd_enabled_var = tk.BooleanVar(value=True)
+        self.ext_prefix_var = tk.StringVar(value="扩展重测结果")
+
         # Spec 变更良率对比（what-if）：默认关闭，不影响原有分析流程。
         self.spec_compare_enabled_var = tk.BooleanVar(value=False)
         self.spec_compare_param_var = tk.StringVar(value="S31")
@@ -620,6 +652,8 @@ class SnpGuiProApp:
         self._configure_logging()
         self._refresh_parameter_table(select_index=0)
         self._refresh_point_table(select_index=0)
+        self._refresh_dbint_table(select_index=0)
+        self._refresh_gd_table(select_index=0)
         self._refresh_source_list()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -704,7 +738,7 @@ class SnpGuiProApp:
             header,
             text=(
                 "给根目录自动识别含 SNP 的文件夹（支持任意层级） ｜ 各自独立重刷并输出到原文件夹 ｜ "
-                ".s2p~.s8p 全端口 ｜ 频段/频点/Spec 变更良率对比"
+                "压缩包免解压直读（可多选多个 lot） ｜ 频段/频点/Spec 对比 ｜ dBINT / 群时延独立模块"
             ),
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(3, 0))
@@ -768,8 +802,9 @@ class SnpGuiProApp:
         ttk.Label(
             frame,
             text=(
-                "只需给一个根目录：自动递归识别其下所有含 SNP 的文件夹（如 SNP/LOT/WAFER/01），"
-                "每个文件夹独立重刷，Excel 默认写入各自的 SNP 文件夹；也支持单文件与压缩包。"
+                "只需给一个根目录：自动递归识别所有含 SNP 的文件夹（如 SNP/LOT/WAFER/01，"
+                "子目录里的压缩包也会自动识别）；压缩包可直接读取、无需解压，"
+                "可一次多选多个 lot 的压缩包（zip/tar/tar.gz/tgz/7z/rar）。"
             ),
             style="Hint.TLabel",
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
@@ -875,13 +910,16 @@ class SnpGuiProApp:
         band_tab = ttk.Frame(self.config_notebook, padding=6)
         point_tab = ttk.Frame(self.config_notebook, padding=6)
         spec_tab = ttk.Frame(self.config_notebook, padding=6)
+        ext_tab = ttk.Frame(self.config_notebook, padding=6)
         self.config_notebook.add(band_tab, text=" 频段重刷配置 ")
         self.config_notebook.add(point_tab, text=" 频点清单 Point Probe ")
         self.config_notebook.add(spec_tab, text=" Spec 变更良率对比 ")
+        self.config_notebook.add(ext_tab, text=" dBINT / 群时延（独立模块） ")
 
         self._build_band_tab(band_tab)
         self._build_point_tab(point_tab)
         self._build_spec_compare_tab(spec_tab)
+        self._build_ext_tab(ext_tab)
 
     def _build_band_tab(self, parent):
         parent.columnconfigure(0, weight=1)
@@ -1117,6 +1155,178 @@ class SnpGuiProApp:
             (self.spec_compare_new_entry, "normal"),
         ])
 
+    # -------------------------- 扩展模块：dBINT / 群时延 --------------------------
+    def _build_ext_tab(self, parent):
+        """独立扩展模块页签：配置、运行、输出都与正常 SNP 重刷分开。"""
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(0, weight=1)
+
+        self.ext_notebook = ttk.Notebook(parent)
+        self.ext_notebook.grid(row=0, column=0, sticky="nsew")
+        dbint_tab = ttk.Frame(self.ext_notebook, padding=6)
+        gd_tab = ttk.Frame(self.ext_notebook, padding=6)
+        self.ext_notebook.add(dbint_tab, text=" dBINT 重刷 ")
+        self.ext_notebook.add(gd_tab, text=" 群时延 Group Delay ")
+        self._build_dbint_subtab(dbint_tab)
+        self._build_gd_subtab(gd_tab)
+
+        bar = ttk.Frame(parent)
+        bar.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        ttk.Label(bar, text="扩展结果前缀：").pack(side="left")
+        prefix_entry = ttk.Entry(bar, textvariable=self.ext_prefix_var, width=18)
+        prefix_entry.pack(side="left", padx=(2, 8))
+        self.ext_start_button = ttk.Button(
+            bar, text="开始扩展重刷（独立输出）",
+            command=self.start_ext_processing, style="Accent.TButton",
+        )
+        self.ext_start_button.pack(side="left")
+        ttk.Label(
+            bar,
+            text="与正常 SNP 重刷分开运行，输出独立 Excel（DBINT_* / GD_* 工作表）",
+            style="Hint.TLabel",
+        ).pack(side="left", padx=(10, 0))
+        self.controls_to_disable.append((prefix_entry, "normal"))
+        self.controls_to_disable.append((self.ext_start_button, "normal"))
+
+    def _build_dbint_subtab(self, parent):
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(1, weight=1)
+        header = ttk.Frame(parent)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        self.ext_dbint_check = ttk.Checkbutton(
+            header, text="启用 dBINT 重刷", variable=self.ext_dbint_enabled_var,
+        )
+        self.ext_dbint_check.pack(side="left")
+        ttk.Label(
+            header,
+            text="每个扫描点起窗 + 窗口宽度（越过终点贴边取 终点−窗口），窗内线性均值转 dB，取最大/最小。",
+            style="Hint.TLabel",
+        ).pack(side="left", padx=(8, 0))
+        self.controls_to_disable.append((self.ext_dbint_check, "normal"))
+
+        columns = ("name", "param", "start", "end", "window", "extreme", "lower", "upper")
+        self.dbint_tree = ttk.Treeview(parent, columns=columns, show="headings", height=4)
+        headings = {
+            "name": ("项目名称", 82), "param": ("S参数", 58),
+            "start": ("起始 MHz", 76), "end": ("结束 MHz", 76),
+            "window": ("窗口宽 MHz", 82), "extreme": ("极值", 58),
+            "lower": ("Spec下限 dB", 86), "upper": ("Spec上限 dB", 86),
+        }
+        for col in columns:
+            self.dbint_tree.heading(col, text=headings[col][0])
+            self.dbint_tree.column(col, width=headings[col][1], anchor="w")
+        self.dbint_tree.grid(row=1, column=0, sticky="nsew")
+        self.dbint_tree.bind("<<TreeviewSelect>>", self._on_dbint_selected)
+        self.controls_to_disable.append((self.dbint_tree, "normal"))
+
+        editor = ttk.Frame(parent)
+        editor.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        fields = [
+            ("name", "名称", 8), ("s_param", "S参数", 6),
+            ("start_mhz", "起始", 7), ("end_mhz", "结束", 7),
+            ("window_mhz", "窗口MHz", 7), ("extreme", "极值", 5),
+            ("spec_lower", "Spec下限", 7), ("spec_upper", "Spec上限", 7),
+        ]
+        for index, (key, label, width) in enumerate(fields):
+            ttk.Label(editor, text=label).grid(
+                row=0, column=index * 2, sticky="w", padx=(0, 2)
+            )
+            if key == "extreme":
+                widget = ttk.Combobox(
+                    editor, textvariable=self.dbint_editor_vars[key],
+                    values=("max", "min"), state="readonly", width=width,
+                )
+                state = "readonly"
+            else:
+                widget = ttk.Entry(
+                    editor, textvariable=self.dbint_editor_vars[key], width=width
+                )
+                state = "normal"
+            widget.grid(row=0, column=index * 2 + 1, sticky="w", padx=(0, 6))
+            self.controls_to_disable.append((widget, state))
+
+        ops = ttk.Frame(parent)
+        ops.grid(row=3, column=0, sticky="w", pady=(6, 0))
+        for text, command in [
+            ("添加为新行", self.add_dbint_row),
+            ("更新选中行", self.update_dbint_row),
+            ("删除选中行", self.delete_dbint_row),
+            ("恢复默认", self.restore_default_dbint),
+        ]:
+            btn = ttk.Button(ops, text=text, command=command)
+            btn.pack(side="left", padx=(0, 6))
+            self.controls_to_disable.append((btn, "normal"))
+
+    def _build_gd_subtab(self, parent):
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(1, weight=1)
+        header = ttk.Frame(parent)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        self.ext_gd_check = ttk.Checkbutton(
+            header, text="启用群时延重刷", variable=self.ext_gd_enabled_var,
+        )
+        self.ext_gd_check.pack(side="left")
+        ttk.Label(
+            header,
+            text="相位先展开再按相邻 2/3 点线性拟合求导（端点 2 点、内部 3 点），单位 ns；统计方式 max/min/mean/pp。",
+            style="Hint.TLabel",
+        ).pack(side="left", padx=(8, 0))
+        self.controls_to_disable.append((self.ext_gd_check, "normal"))
+
+        columns = ("name", "param", "start", "end", "stat", "lower", "upper")
+        self.gd_tree = ttk.Treeview(parent, columns=columns, show="headings", height=4)
+        headings = {
+            "name": ("项目名称", 90), "param": ("S参数", 64),
+            "start": ("起始 MHz", 86), "end": ("结束 MHz", 86),
+            "stat": ("统计方式", 86),
+            "lower": ("Spec下限 ns", 90), "upper": ("Spec上限 ns", 90),
+        }
+        for col in columns:
+            self.gd_tree.heading(col, text=headings[col][0])
+            self.gd_tree.column(col, width=headings[col][1], anchor="w")
+        self.gd_tree.grid(row=1, column=0, sticky="nsew")
+        self.gd_tree.bind("<<TreeviewSelect>>", self._on_gd_selected)
+        self.controls_to_disable.append((self.gd_tree, "normal"))
+
+        editor = ttk.Frame(parent)
+        editor.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        fields = [
+            ("name", "名称", 10), ("s_param", "S参数", 7),
+            ("start_mhz", "起始", 8), ("end_mhz", "结束", 8),
+            ("stat", "统计", 7),
+            ("spec_lower", "Spec下限", 8), ("spec_upper", "Spec上限", 8),
+        ]
+        for index, (key, label, width) in enumerate(fields):
+            ttk.Label(editor, text=label).grid(
+                row=0, column=index * 2, sticky="w", padx=(0, 2)
+            )
+            if key == "stat":
+                widget = ttk.Combobox(
+                    editor, textvariable=self.gd_editor_vars[key],
+                    values=("max", "min", "mean", "pp"),
+                    state="readonly", width=width,
+                )
+                state = "readonly"
+            else:
+                widget = ttk.Entry(
+                    editor, textvariable=self.gd_editor_vars[key], width=width
+                )
+                state = "normal"
+            widget.grid(row=0, column=index * 2 + 1, sticky="w", padx=(0, 8))
+            self.controls_to_disable.append((widget, state))
+
+        ops = ttk.Frame(parent)
+        ops.grid(row=3, column=0, sticky="w", pady=(6, 0))
+        for text, command in [
+            ("添加为新行", self.add_gd_row),
+            ("更新选中行", self.update_gd_row),
+            ("删除选中行", self.delete_gd_row),
+            ("恢复默认", self.restore_default_gd),
+        ]:
+            btn = ttk.Button(ops, text=text, command=command)
+            btn.pack(side="left", padx=(0, 6))
+            self.controls_to_disable.append((btn, "normal"))
+
     def _parameter_labels(self) -> tuple[str, ...]:
         """当前已配置频段的 S 参数标签（去重、保持界面顺序）。"""
         labels: list[str] = []
@@ -1182,10 +1392,11 @@ class SnpGuiProApp:
             self._add_paths([path])
 
     def add_archives(self):
+        """多选多个 lot 的压缩包，直接读取包内 SNP，不走手工解压。"""
         paths = filedialog.askopenfilenames(
-            title="选择压缩包（可多选）",
+            title="选择压缩包（可多选多个 lot；直接读取内容，无需解压）",
             filetypes=[
-                ("支持的压缩包", "*.zip *.tar *.tar.gz *.tgz *.7z *.rar"),
+                ("支持的压缩包", "*.zip *.tar *.tar.gz *.tgz *.gz *.7z *.rar"),
                 ("所有文件", "*.*"),
             ],
             parent=self.root,
@@ -1392,6 +1603,212 @@ class SnpGuiProApp:
     def restore_default_parameters(self):
         self.parameter_rows = [dict(r) for r in DEFAULT_PARAMETER_ROWS]
         self._refresh_parameter_table(select_index=0)
+
+    # -------------------------- dBINT 配置表操作 --------------------------
+    def _refresh_dbint_table(self, select_index=None):
+        self.dbint_tree.delete(*self.dbint_tree.get_children())
+        for row in self.dbint_rows:
+            self.dbint_tree.insert("", "end", values=(
+                row.get("name", ""), row.get("s_param", ""),
+                row.get("start_mhz", ""), row.get("end_mhz", ""),
+                row.get("window_mhz", ""), row.get("extreme", "max"),
+                row.get("spec_lower", ""), row.get("spec_upper", ""),
+            ))
+        children = self.dbint_tree.get_children()
+        if children and select_index is not None:
+            index = min(select_index, len(children) - 1)
+            self.dbint_tree.selection_set(children[index])
+
+    def _on_dbint_selected(self, _event=None):
+        selected = self.dbint_tree.selection()
+        if not selected:
+            return
+        values = self.dbint_tree.item(selected[0], "values")
+        if len(values) < 8:
+            return
+        for key, value in zip(
+            ("name", "s_param", "start_mhz", "end_mhz", "window_mhz",
+             "extreme", "spec_lower", "spec_upper"), values
+        ):
+            self.dbint_editor_vars[key].set(value)
+
+    def _read_dbint_editor_row(self) -> dict:
+        name = self.dbint_editor_vars["name"].get().strip()
+        if not name:
+            raise ValueError("项目名称不能为空")
+        s_param = self.dbint_editor_vars["s_param"].get().strip().upper()
+        if not PARAMETER_PATTERN.match(s_param):
+            raise ValueError("S 参数格式应为 S11~S88，例如 S31")
+        numbers = {}
+        for key, label in (
+            ("start_mhz", "起始频率"), ("end_mhz", "结束频率"),
+            ("window_mhz", "窗口宽度"),
+        ):
+            text = self.dbint_editor_vars[key].get().strip()
+            try:
+                numbers[key] = float(text)
+            except ValueError as exc:
+                raise ValueError(f"{label}必须是数字") from exc
+        if numbers["start_mhz"] >= numbers["end_mhz"]:
+            raise ValueError("起始频率必须小于结束频率")
+        if numbers["window_mhz"] <= 0:
+            raise ValueError("窗口宽度必须大于 0")
+        extreme = self.dbint_editor_vars["extreme"].get().strip().lower()
+        if extreme not in {"max", "min"}:
+            raise ValueError("极值方式只能为 max 或 min")
+        spec_lower = self.dbint_editor_vars["spec_lower"].get().strip()
+        spec_upper = self.dbint_editor_vars["spec_upper"].get().strip()
+        for value, label in ((spec_lower, "Spec下限"), (spec_upper, "Spec上限")):
+            if value:
+                try:
+                    float(value)
+                except ValueError as exc:
+                    raise ValueError(f"{label}必须是数字") from exc
+        if spec_lower and spec_upper and float(spec_lower) > float(spec_upper):
+            raise ValueError("Spec 下限不能大于上限")
+        return {
+            "name": name, "s_param": s_param,
+            "start_mhz": str(numbers["start_mhz"]),
+            "end_mhz": str(numbers["end_mhz"]),
+            "window_mhz": str(numbers["window_mhz"]),
+            "extreme": extreme,
+            "spec_lower": spec_lower, "spec_upper": spec_upper,
+        }
+
+    def add_dbint_row(self):
+        try:
+            row = self._read_dbint_editor_row()
+        except ValueError as exc:
+            messagebox.showwarning("dBINT 配置无效", str(exc), parent=self.root)
+            return
+        self.dbint_rows.append(row)
+        self._refresh_dbint_table(select_index=len(self.dbint_rows) - 1)
+
+    def update_dbint_row(self):
+        selected = self.dbint_tree.selection()
+        if not selected:
+            messagebox.showwarning("未选中", "请先选中一行 dBINT 配置。", parent=self.root)
+            return
+        try:
+            row = self._read_dbint_editor_row()
+        except ValueError as exc:
+            messagebox.showwarning("dBINT 配置无效", str(exc), parent=self.root)
+            return
+        index = self.dbint_tree.index(selected[0])
+        self.dbint_rows[index] = row
+        self._refresh_dbint_table(select_index=index)
+
+    def delete_dbint_row(self):
+        selected = self.dbint_tree.selection()
+        if not selected:
+            return
+        index = self.dbint_tree.index(selected[0])
+        self.dbint_rows.pop(index)
+        self._refresh_dbint_table(select_index=min(index, len(self.dbint_rows) - 1))
+
+    def restore_default_dbint(self):
+        self.dbint_rows = [dict(r) for r in DEFAULT_DBINT_ROWS]
+        self._refresh_dbint_table(select_index=0)
+
+    # -------------------------- 群时延配置表操作 --------------------------
+    def _refresh_gd_table(self, select_index=None):
+        self.gd_tree.delete(*self.gd_tree.get_children())
+        for row in self.gd_rows:
+            self.gd_tree.insert("", "end", values=(
+                row.get("name", ""), row.get("s_param", ""),
+                row.get("start_mhz", ""), row.get("end_mhz", ""),
+                row.get("stat", "max"),
+                row.get("spec_lower", ""), row.get("spec_upper", ""),
+            ))
+        children = self.gd_tree.get_children()
+        if children and select_index is not None:
+            index = min(select_index, len(children) - 1)
+            self.gd_tree.selection_set(children[index])
+
+    def _on_gd_selected(self, _event=None):
+        selected = self.gd_tree.selection()
+        if not selected:
+            return
+        values = self.gd_tree.item(selected[0], "values")
+        if len(values) < 7:
+            return
+        for key, value in zip(
+            ("name", "s_param", "start_mhz", "end_mhz", "stat",
+             "spec_lower", "spec_upper"), values
+        ):
+            self.gd_editor_vars[key].set(value)
+
+    def _read_gd_editor_row(self) -> dict:
+        name = self.gd_editor_vars["name"].get().strip()
+        if not name:
+            raise ValueError("项目名称不能为空")
+        s_param = self.gd_editor_vars["s_param"].get().strip().upper()
+        if not PARAMETER_PATTERN.match(s_param):
+            raise ValueError("S 参数格式应为 S11~S88，例如 S31")
+        numbers = {}
+        for key, label in (("start_mhz", "起始频率"), ("end_mhz", "结束频率")):
+            text = self.gd_editor_vars[key].get().strip()
+            try:
+                numbers[key] = float(text)
+            except ValueError as exc:
+                raise ValueError(f"{label}必须是数字") from exc
+        if numbers["start_mhz"] >= numbers["end_mhz"]:
+            raise ValueError("起始频率必须小于结束频率")
+        stat = self.gd_editor_vars["stat"].get().strip().lower()
+        if stat not in {"max", "min", "mean", "pp"}:
+            raise ValueError("统计方式只能为 max / min / mean / pp")
+        spec_lower = self.gd_editor_vars["spec_lower"].get().strip()
+        spec_upper = self.gd_editor_vars["spec_upper"].get().strip()
+        for value, label in ((spec_lower, "Spec下限"), (spec_upper, "Spec上限")):
+            if value:
+                try:
+                    float(value)
+                except ValueError as exc:
+                    raise ValueError(f"{label}必须是数字") from exc
+        if spec_lower and spec_upper and float(spec_lower) > float(spec_upper):
+            raise ValueError("Spec 下限不能大于上限")
+        return {
+            "name": name, "s_param": s_param,
+            "start_mhz": str(numbers["start_mhz"]),
+            "end_mhz": str(numbers["end_mhz"]),
+            "stat": stat,
+            "spec_lower": spec_lower, "spec_upper": spec_upper,
+        }
+
+    def add_gd_row(self):
+        try:
+            row = self._read_gd_editor_row()
+        except ValueError as exc:
+            messagebox.showwarning("群时延配置无效", str(exc), parent=self.root)
+            return
+        self.gd_rows.append(row)
+        self._refresh_gd_table(select_index=len(self.gd_rows) - 1)
+
+    def update_gd_row(self):
+        selected = self.gd_tree.selection()
+        if not selected:
+            messagebox.showwarning("未选中", "请先选中一行群时延配置。", parent=self.root)
+            return
+        try:
+            row = self._read_gd_editor_row()
+        except ValueError as exc:
+            messagebox.showwarning("群时延配置无效", str(exc), parent=self.root)
+            return
+        index = self.gd_tree.index(selected[0])
+        self.gd_rows[index] = row
+        self._refresh_gd_table(select_index=index)
+
+    def delete_gd_row(self):
+        selected = self.gd_tree.selection()
+        if not selected:
+            return
+        index = self.gd_tree.index(selected[0])
+        self.gd_rows.pop(index)
+        self._refresh_gd_table(select_index=min(index, len(self.gd_rows) - 1))
+
+    def restore_default_gd(self):
+        self.gd_rows = [dict(r) for r in DEFAULT_GD_ROWS]
+        self._refresh_gd_table(select_index=0)
 
     # -------------------------- 频点清单操作 --------------------------
     def _refresh_point_table(self, select_index=None):
@@ -1692,6 +2109,15 @@ class SnpGuiProApp:
             "SPEC_COMPARE_NEW_SPEC_DB": self.spec_compare_new_var.get().strip(),
         }
 
+    def _build_ext_settings(self) -> dict:
+        """扩展模块（dBINT / 群时延）配置，独立于正常重刷设置。"""
+        return {
+            "EXT_DBINT_ENABLED": bool(self.ext_dbint_enabled_var.get()),
+            "EXT_GD_ENABLED": bool(self.ext_gd_enabled_var.get()),
+            "DBINT_ITEMS": [dict(row) for row in self.dbint_rows],
+            "GD_ITEMS": [dict(row) for row in self.gd_rows],
+        }
+
     def start_processing(self, wafer_filter: set[str] | None = None):
         if self.running:
             return
@@ -1787,6 +2213,110 @@ class SnpGuiProApp:
         )
         self.worker.start()
 
+    def start_ext_processing(self):
+        """独立运行 dBINT / 群时延重刷，不触发正常 SNP 重刷，输出独立 Excel。"""
+        if self.running:
+            return
+        if not self.source_paths:
+            messagebox.showwarning(
+                "无数据源", "请先添加 SNP 文件、文件夹或压缩包。", parent=self.root
+            )
+            return
+
+        try:
+            settings = self._build_ext_settings()
+            ext_core.apply_ext_settings(settings)
+            ext_core.validate_ext_configuration()
+        except Exception as exc:
+            messagebox.showerror("扩展配置校验失败", str(exc), parent=self.root)
+            return
+
+        self._set_running(True)
+        self._append_log("─" * 76)
+        self._append_log("开始扩展重刷（dBINT / 群时延独立模块，与正常 SNP 重刷分开输出）")
+        if settings["EXT_DBINT_ENABLED"]:
+            desc = "；".join(
+                f"{item['name']} {str(item.get('s_param', '')).upper()} "
+                f"{item.get('start_mhz')}~{item.get('end_mhz')}MHz "
+                f"窗口 {item.get('window_mhz')}MHz 取{item.get('extreme', 'max')}"
+                for item in settings["DBINT_ITEMS"]
+            )
+            self._append_log(f"dBINT：{desc or '（无配置）'}")
+        else:
+            self._append_log("dBINT：未启用")
+        if settings["EXT_GD_ENABLED"]:
+            desc = "；".join(
+                f"{item['name']} {str(item.get('s_param', '')).upper()} "
+                f"{item.get('start_mhz')}~{item.get('end_mhz')}MHz "
+                f"{item.get('stat', 'max')}"
+                for item in settings["GD_ITEMS"]
+            )
+            self._append_log(f"群时延：{desc or '（无配置）'}")
+        else:
+            self._append_log("群时延：未启用")
+        if self.output_dir is None:
+            self._append_log(
+                "输出位置：各 SNP 所在文件夹（独立 扩展重测结果_*.xlsx，"
+                "不会覆盖正常重刷结果）"
+            )
+        else:
+            self._append_log(f"扩展结果目录：{self.output_dir}")
+        self.status_var.set("正在运行 dBINT / 群时延扩展重刷…")
+
+        # 与正常处理一致：Tk 变量只在主线程读取后再交给后台线程。
+        paths = list(self.source_paths)
+        output_dir = self.output_dir
+        prefix = self.ext_prefix_var.get().strip() or "扩展重测结果"
+        recursive = self.recursive_var.get()
+
+        def on_file_progress(i, total, name):
+            self.event_queue.put(
+                ("progress", f"[扩展 {i}/{total}] {Path(name).name}")
+            )
+
+        def on_group_progress(index, total_groups, label, phase, done, count):
+            prefix_text = (
+                f"[扩展 文件夹 {index}/{total_groups}] {label}"
+                if total_groups > 1 else f"[扩展 文件夹] {label}"
+            )
+            if phase == "start":
+                self.event_queue.put(("progress", f"{prefix_text} 开始处理…"))
+            elif phase == "export":
+                self.event_queue.put(("progress", f"{prefix_text} 正在写入 Excel…"))
+            elif phase == "done":
+                self.event_queue.put(("progress", f"{prefix_text} 完成"))
+            elif phase == "failed":
+                self.event_queue.put(("log", f"  ✗ {prefix_text} 输出失败"))
+
+        def worker():
+            try:
+                with contextlib.redirect_stderr(_QueueWriter(self.event_queue)):
+                    report = ext_core.run_ext_analysis(
+                        paths=paths,
+                        output_dir=output_dir,
+                        output_prefix=prefix,
+                        recursive=recursive,
+                        progress=on_file_progress,
+                        group_progress=on_group_progress,
+                    )
+                self.event_queue.put(("ext_done", report))
+            except Exception as exc:
+                self.event_queue.put(("ext_done", {
+                    "status": "export_failed",
+                    "output_path": None,
+                    "output_paths": [],
+                    "groups": [],
+                    "errors": [str(exc)],
+                    "total": 0, "success": 0, "failed": 0,
+                    "dbint_enabled": settings["EXT_DBINT_ENABLED"],
+                    "gd_enabled": settings["EXT_GD_ENABLED"],
+                }))
+
+        self.worker = threading.Thread(
+            target=worker, name="SNP-Ext-Worker", daemon=True
+        )
+        self.worker.start()
+
     def _set_running(self, running: bool):
         self.running = running
         for item in self.controls_to_disable:
@@ -1818,6 +2348,8 @@ class SnpGuiProApp:
                     self._handle_wafers(payload)
                 elif kind == "done":
                     self._processing_done(payload)
+                elif kind == "ext_done":
+                    self._ext_processing_done(payload)
         except queue.Empty:
             pass
         self.root.after(80, self._poll_events)
@@ -2031,6 +2563,155 @@ class SnpGuiProApp:
                 self.spec_compare_result_var.set("处理失败，未生成 Spec 对比结果（详见日志）。")
             messagebox.showerror(
                 "处理失败", "\n".join(report.get("errors", ["未知错误"]))[:600],
+                parent=self.root,
+            )
+
+    def _ext_processing_done(self, report: dict):
+        """扩展模块（dBINT / 群时延）完成后的汇总、日志与弹窗。"""
+        self._set_running(False)
+        status = report.get("status")
+        for error in report.get("errors", []):
+            self._append_log(f"提示：{error}")
+
+        if status == "success":
+            groups = report.get("groups") or []
+            succeeded_groups = [
+                g for g in groups if g.get("status") == "success"
+            ]
+            output_paths = report.get("output_paths") or [
+                g.get("output_path") for g in succeeded_groups
+                if g.get("output_path")
+            ]
+            group_count = report.get("group_count", len(groups))
+            succeeded_count = report.get("succeeded_groups", len(succeeded_groups))
+            failed_groups = report.get("failed_groups", 0)
+
+            if self.output_dir is not None:
+                self.last_output_dir = Path(self.output_dir)
+            elif succeeded_groups:
+                dirs = [
+                    Path(g["output_dir"]) for g in succeeded_groups
+                    if g.get("output_dir")
+                ]
+                if len(dirs) == 1:
+                    self.last_output_dir = dirs[0]
+                elif dirs:
+                    try:
+                        self.last_output_dir = Path(
+                            os.path.commonpath([str(d) for d in dirs])
+                        )
+                    except ValueError:
+                        self.last_output_dir = dirs[0]
+            else:
+                self.last_output_dir = None
+            self.open_dir_button.configure(
+                state="normal" if self.last_output_dir else "disabled"
+            )
+
+            total = report.get("total", 0)
+            success = report.get("success", 0)
+            failed = report.get("failed", 0)
+            module_lines: list[str] = []
+            status_bits: list[str] = []
+            if report.get("dbint_enabled"):
+                judged = report.get("dbint_judged") or 0
+                passed = report.get("dbint_passed") or 0
+                if judged:
+                    yp = report.get("dbint_yield_pct")
+                    module_lines.append(
+                        f"dBINT：PASS {passed}/{judged} = {yp}%"
+                    )
+                    status_bits.append(f"dBINT 良率 {yp}%")
+                else:
+                    module_lines.append("dBINT：无 Spec 判定结果")
+            if report.get("gd_enabled"):
+                judged = report.get("gd_judged") or 0
+                passed = report.get("gd_passed") or 0
+                if judged:
+                    yp = report.get("gd_yield_pct")
+                    module_lines.append(
+                        f"群时延：PASS {passed}/{judged} = {yp}%"
+                    )
+                    status_bits.append(f"群时延良率 {yp}%")
+                else:
+                    module_lines.append("群时延：无 Spec 判定结果")
+            module_text = (
+                "\n" + "\n".join(module_lines) if module_lines else ""
+            )
+
+            self._append_log("扩展各文件夹结果：")
+            for idx, item in enumerate(groups, 1):
+                if item.get("status") == "success":
+                    self._append_log(
+                        f"  [{idx}/{len(groups)}] {item['group']}："
+                        f"文件 {item['total']}，成功 {item['success']}，"
+                        f"失败 {item['failed']} → {item['output_path']}"
+                    )
+                else:
+                    self._append_log(
+                        f"  [{idx}/{len(groups)}] {item['group']}：输出失败 "
+                        + "；".join(item.get("errors") or [])
+                    )
+
+            group_text = ""
+            if group_count > 1:
+                group_text = (
+                    f"\n已对 {succeeded_count}/{group_count} 个含 SNP 的"
+                    "文件夹/压缩包独立输出扩展结果。"
+                )
+                if failed_groups:
+                    group_text += f"\n写入失败的文件夹：{failed_groups} 个（详见日志）。"
+                location_text = (
+                    f"\n\n输出位置：{self.last_output_dir}\n（各 SNP 文件夹内）"
+                )
+            elif len(succeeded_groups) == 1:
+                location_text = f"\n\n{output_paths[0]}"
+            else:
+                location_text = ""
+
+            if group_count > 1:
+                status_text = (
+                    f"完成（扩展）：{succeeded_count}/{group_count} 个文件夹独立输出；"
+                    f"总数 {total}，成功 {success}，失败 {failed}"
+                )
+            else:
+                status_text = (
+                    f"完成（扩展）：总数 {total}，成功 {success}，失败 {failed}"
+                )
+            if status_bits:
+                status_text += "；" + "，".join(status_bits)
+            self.status_var.set(status_text)
+            if output_paths:
+                self._append_log("扩展 Excel 已生成：" + " | ".join(output_paths))
+
+            message = (
+                f"扩展重刷（dBINT / 群时延）完成\n"
+                f"总数 {total}，成功 {success}，失败 {failed}"
+                f"{module_text}{group_text}{location_text}"
+            )
+            if failed_groups:
+                messagebox.showwarning(
+                    "扩展重刷完成（部分文件夹写入失败）", message, parent=self.root
+                )
+            else:
+                messagebox.showinfo("扩展重刷完成", message, parent=self.root)
+        elif status == "no_data":
+            errors = report.get("errors") or []
+            self.status_var.set("扩展重刷：没有可处理的数据")
+            self._append_log("扩展重刷未发现可处理的 SNP 文件：")
+            for error in errors[:20]:
+                self._append_log(f"  · {error}")
+            messagebox.showwarning(
+                "没有找到可处理的 SNP 文件",
+                "所选路径下没有找到可解析的 SNP 文件。\n"
+                + ("\n".join(errors[:6]) if errors else ""),
+                parent=self.root,
+            )
+        else:
+            self.status_var.set("扩展重刷失败")
+            messagebox.showerror(
+                "扩展重刷失败",
+                "\n".join(report.get("errors", ["未知错误"]))[:600],
                 parent=self.root,
             )
 
@@ -2259,6 +2940,43 @@ def run_selftest(argv: list[str]) -> int:
                 + "）"
             )
         ok = ok and spec_ok
+
+        # 扩展模块自检：dBINT + 群时延独立输出（默认配置）
+        ext_core.apply_ext_settings(ext_core.default_ext_settings())
+        ext_ok = False
+        try:
+            ext_core.validate_ext_configuration()
+            ext_report = ext_core.run_ext_analysis(
+                paths=[target], output_dir=app_dir(),
+                output_prefix="自检扩展", recursive=True,
+            )
+            if ext_report.get("status") == "success":
+                emit(
+                    f"扩展重刷  ：dBINT 判定 "
+                    f"{ext_report.get('dbint_passed')}/{ext_report.get('dbint_judged')}，"
+                    f"群时延判定 "
+                    f"{ext_report.get('gd_passed')}/{ext_report.get('gd_judged')}，"
+                    f"文件 {ext_report.get('success')}/{ext_report.get('total')} 成功"
+                )
+                ext_ok = inspect_outputs(
+                    "扩展自检",
+                    ext_report,
+                    {
+                        "DBINT_Wafer_Summary", "DBINT_Summary", "DBINT_Detail",
+                        "GD_Wafer_Summary", "GD_Summary", "GD_Detail",
+                        "Failed_Files",
+                    },
+                )
+            else:
+                emit(
+                    "扩展重刷  ：未执行（"
+                    + "; ".join(ext_report.get("errors", [])[:3])
+                    + "）"
+                )
+        except Exception as exc:
+            emit(f"扩展重刷  ：自检异常：{exc}")
+        ok = ok and ext_ok
+
         emit("结论       ：" + ("通过" if ok else "未通过"))
     except Exception:
         emit("自检异常：\n" + traceback.format_exc())

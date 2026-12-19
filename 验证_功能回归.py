@@ -233,7 +233,10 @@ def main() -> int:
         print("缺少示例数据，请先运行：python make_mock_snp.py")
         return 2
     if OUT.exists():
-        shutil.rmtree(OUT)
+        try:
+            shutil.rmtree(OUT)
+        except OSError as exc:
+            print(f"提示：旧输出目录未能自动清理（{exc}），请先手动删除后重跑：{OUT}")
     OUT.mkdir(parents=True, exist_ok=True)
 
     print("=" * 74)

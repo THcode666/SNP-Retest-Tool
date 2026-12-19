@@ -5,12 +5,13 @@ cd /d "%~dp0"
 title SNP 重测工具 增强版 - Windows EXE 一键打包
 
 echo ============================================================
-echo   SNP 重测工具 增强版 v2.0 - Windows EXE 一键打包
+echo   SNP 重测工具 增强版 v2.4 - Windows EXE 一键打包
 echo ============================================================
 echo.
 
 if not exist "snp_gui_pro.py" goto missing_files
 if not exist "snp_core_pro.py" goto missing_files
+if not exist "snp_ext_pro.py" goto missing_files
 if not exist "snp_vfs.py" goto missing_files
 if not exist "tools\7z.exe" goto missing_tools
 if not exist "app_icon.ico" goto missing_icon
@@ -67,7 +68,7 @@ exit /b 0
 :missing_files
 echo.
 echo [错误] 项目文件不完整。请确认本脚本与以下文件位于同一目录：
-echo        snp_gui_pro.py、snp_core_pro.py、snp_vfs.py、requirements.txt
+echo        snp_gui_pro.py、snp_core_pro.py、snp_ext_pro.py、snp_vfs.py、requirements.txt
 echo.
 pause
 exit /b 1

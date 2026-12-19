@@ -389,7 +389,10 @@ class SourceSet:
     def _archive_group(self, archive: Path, group_label: str | None = None) -> tuple[SnpGroup, str, str]:
         archive = Path(os.path.abspath(str(archive)))
         parent = archive.parent
-        label = group_label or archive.name
+        # 直接添加多个 lot 下的同名压缩包时，把父目录带上便于在扫描结果/日志中区分。
+        label = group_label or (
+            f"{parent.name}/{archive.name}" if parent.name else archive.name
+        )
         key = "archive:" + _path_key(archive)
         group = self._get_group(
             key, label, parent, "archive", slug=archive.stem or archive.name,

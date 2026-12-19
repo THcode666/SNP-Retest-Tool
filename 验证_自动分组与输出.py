@@ -602,7 +602,7 @@ def remove_work() -> None:
             if WORK.exists():
                 shutil.rmtree(WORK)
             return
-        except PermissionError:
+        except OSError:
             time.sleep(0.3)
     print(f"提示：临时目录未能自动删除，可手动清理 {WORK}")
 
