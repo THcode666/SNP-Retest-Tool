@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import time
@@ -25,6 +26,9 @@ import snp_gui_pro as gui  # noqa: E402
 DATA = ROOT / "示例数据"
 ABNORMAL = ROOT / "示例数据_异常"
 OUT = ROOT / "自检结果"
+# 隔离 GUI 配置，避免读到用户真实配置或把测试配置写进用户目录
+TEST_CONFIG = OUT / "_test_config_functional.json"
+os.environ["SNP_CONFIG_PATH"] = str(TEST_CONFIG)
 
 RESULTS: list[tuple[str, bool, str]] = []
 
@@ -34,13 +38,12 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
 
 
-def settings(mode: str = "both", probe: str = "exact",
+def settings(mode: str = "both",
              points: list[dict] | None = None) -> dict:
     """与界面默认值一致的配置：S31/S32 各一段带内 Spec，两个频点。"""
     return {
         "S_PARAMETERS": [(3, 1), (3, 2)],
         "EXTREME_MODE": "min",
-        "POINT_PROBE_MODE": probe,
         "ZERO_MAGNITUDE_DB": "-300",
         "S_PARAMETER_BANDS": {
             "S31": [("4000_4400", 4000.0, 4400.0, 1.0, -8.0, 0.0)],
@@ -55,7 +58,6 @@ def settings(mode: str = "both", probe: str = "exact",
              "spec_lower": -8.0, "spec_upper": 0.0},
         ],
         "POINT_OUTPUT_MODE": "separate",
-        "NEAREST_TOLERANCE_MHZ": 0.05,
     }
 
 
@@ -134,21 +136,35 @@ def scenario_judgement() -> None:
 
 
 def scenario_probe_modes() -> None:
-    """同一目标频点（4000.25，不在 1 MHz 网格上）在三种模式下的行为。"""
+    """Point Probe 只支持精确匹配：网格外目标频点直接失败，网格内命中为「精确」。"""
     import pandas as pd
-    point = [{"name": "PX", "freq_mhz": 4000.25, "s_params": "S31",
-              "spec_lower": -8.0, "spec_upper": 0.0}]
-    for mode, expect in (("exact", "失败"), ("nearest", "失败"), ("interpolate", "插值")):
-        core.apply_settings(settings(mode="point", probe=mode, points=point))
-        core.validate_configuration()
-        report = core.run_analysis(
-            paths=[str(DATA / "WAFER01" / "WAFER01_site_12_7.s4p")],
-            output_dir=OUT, output_prefix=f"E_{mode}",
-        )
-        frame = pd.read_excel(report["output_path"], sheet_name="Point_Probe")
-        label = str(frame.iloc[0]["取值方式"])
-        check(f"频点取值方式 {mode} → {expect}", label == expect,
-              f"实际 {label}，值 {frame.iloc[0]['sample_value_dB']}")
+    off_grid = [{"name": "PX", "freq_mhz": 4000.25, "s_params": "S31",
+                 "spec_lower": -8.0, "spec_upper": 0.0}]
+    core.apply_settings(settings(mode="point", points=off_grid))
+    core.validate_configuration()
+    report = core.run_analysis(
+        paths=[str(DATA / "WAFER01" / "WAFER01_site_12_7.s4p")],
+        output_dir=OUT, output_prefix="E_off_grid",
+    )
+    frame = pd.read_excel(report["output_path"], sheet_name="Point_Probe")
+    label = str(frame.iloc[0]["取值方式"])
+    check("频点非网格目标值不再最近邻/插值，直接记失败",
+          label == "失败" and report["failed"] >= 1,
+          f"取值方式={label}，值 {frame.iloc[0]['sample_value_dB']}")
+
+    on_grid = [{"name": "FY", "freq_mhz": 4000.0, "s_params": "S31",
+                "spec_lower": -8.0, "spec_upper": 0.0}]
+    core.apply_settings(settings(mode="point", points=on_grid))
+    core.validate_configuration()
+    report_ok = core.run_analysis(
+        paths=[str(DATA / "WAFER01" / "WAFER01_site_12_7.s4p")],
+        output_dir=OUT, output_prefix="E_on_grid",
+    )
+    frame_ok = pd.read_excel(report_ok["output_path"], sheet_name="Point_Probe")
+    check("频点精确命中时取值方式为「精确」",
+          str(frame_ok.iloc[0]["取值方式"]) == "精确"
+          and abs(float(frame_ok.iloc[0]["实际频率_MHz"]) - 4000.0) < 1e-9,
+          f"取值方式={frame_ok.iloc[0]['取值方式']} freq={frame_ok.iloc[0]['实际频率_MHz']}")
 
 
 def scenario_excel_layout() -> None:
@@ -200,7 +216,7 @@ def scenario_gui() -> None:
     check("GUI 接受单个 SNP 文件", app.source_paths == [single])
     check("数据源标签识别为 SNP文件", "SNP文件" in app.source_list.get(0))
 
-    app.start_processing(None)
+    app.start_processing()
     deadline = time.time() + 120
     while app.running and time.time() < deadline:
         root.update()
@@ -214,7 +230,7 @@ def scenario_gui() -> None:
 
     app.clear_sources()
     app._add_paths([str(DATA), str(OUT / "mock_pack.zip")])
-    app.start_processing(None)
+    app.start_processing()
     deadline = time.time() + 300
     while app.running and time.time() < deadline:
         root.update()
@@ -238,6 +254,10 @@ def main() -> int:
         except OSError as exc:
             print(f"提示：旧输出目录未能自动清理（{exc}），请先手动删除后重跑：{OUT}")
     OUT.mkdir(parents=True, exist_ok=True)
+    try:
+        TEST_CONFIG.unlink()
+    except OSError:
+        pass
 
     print("=" * 74)
     scenario_single_files()

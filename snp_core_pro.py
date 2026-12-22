@@ -43,13 +43,8 @@ EXTREME_MODE = "min"          # min / max
 ZERO_MAGNITUDE_DB = -300.0
 RECURSIVE = True
 
-# Point Probe 取值预设：
-#   exact       精确匹配，容差 FREQ_TOLERANCE_MHZ（1 Hz），缺失即失败
-#   nearest     允许最近邻，容差 NEAREST_TOLERANCE_MHZ
-#   interpolate 允许线性插值
-POINT_PROBE_MODE = "exact"    # exact / nearest / interpolate
-FREQ_TOLERANCE_MHZ = 1e-6     # 精确模式容差 1 Hz
-NEAREST_TOLERANCE_MHZ = 0.05  # 最近邻模式最大允许偏差（MHz）
+# Point Probe 只做精确匹配：容差 FREQ_TOLERANCE_MHZ（1 Hz），缺失即失败。
+FREQ_TOLERANCE_MHZ = 1e-6
 
 # 频点清单：每项为一个指定目标频点。
 #   name     频点名称（用于列名与输出标识）
@@ -121,8 +116,6 @@ UNGROUPED = "未分组"
 
 PROBE_LABELS = {
     "exact": "精确",
-    "nearest": "最近邻",
-    "interpolate": "插值",
 }
 
 ANALYSIS_MODES = {
@@ -387,16 +380,12 @@ def judge_spec(value_db: float | None,
 def validate_configuration() -> None:
     if EXTREME_MODE not in {"min", "max"}:
         raise ValueError('EXTREME_MODE 只能为 "min" 或 "max"')
-    if POINT_PROBE_MODE not in PROBE_LABELS:
-        raise ValueError("POINT_PROBE_MODE 只能为 exact / nearest / interpolate")
     if ANALYSIS_MODE not in ANALYSIS_MODES:
         raise ValueError("ANALYSIS_MODE 只能为 band / point / both")
     if POINT_OUTPUT_MODE not in {"separate", "combined"}:
         raise ValueError("POINT_OUTPUT_MODE 只能为 separate / combined")
     if not isinstance(ZERO_MAGNITUDE_DB, (int, float)) or not math.isfinite(ZERO_MAGNITUDE_DB):
         raise ValueError("ZERO_MAGNITUDE_DB 必须是有限数值")
-    if not math.isfinite(NEAREST_TOLERANCE_MHZ) or NEAREST_TOLERANCE_MHZ < 0:
-        raise ValueError("NEAREST_TOLERANCE_MHZ 必须是非负有限数字")
 
     selections = get_s_parameter_selections()
     for label, _ in selections:
@@ -742,10 +731,10 @@ class ProbePoint:
 
     target_mhz: float
     value_db: float
-    method: str             # exact / nearest / interpolate
-    actual_mhz: float       # 实际取值频率（插值时为区间重心）
+    method: str             # 固定为 exact
+    actual_mhz: float       # 实际命中的频率
     deviation_mhz: float
-    source_detail: str      # 插值两端点描述
+    source_detail: str      # 命中说明
 
 
 def _find_nearest(freqs: list[float], target: float) -> tuple[float, int]:
@@ -761,54 +750,19 @@ def _find_nearest(freqs: list[float], target: float) -> tuple[float, int]:
     return abs(freqs[idx] - target), idx
 
 
-def probe_point(freqs: list[float], values: list[float], target: float,
-                mode: str) -> ProbePoint:
-    """按指定模式取目标频点的值，并标记来源。"""
+def probe_point(freqs: list[float], values: list[float], target: float) -> ProbePoint:
+    """精确匹配目标频点，容差 1 Hz；缺失即抛错，不做最近邻或插值。"""
     if len(freqs) != len(values) or not freqs:
         raise ValueError("频率与 dB 数据数量不一致或为空")
 
-    if mode == "exact":
-        distance, idx = _find_nearest(freqs, target)
-        if distance > FREQ_TOLERANCE_MHZ:
-            raise ValueError(
-                f"缺少目标频点 {target:g} MHz（最近点偏差 {distance:g} MHz），"
-                "精确模式不做插值"
-            )
-        return ProbePoint(target, values[idx], "exact",
-                          freqs[idx], distance, f"精确命中 {freqs[idx]:g} MHz")
-
-    if mode == "nearest":
-        distance, idx = _find_nearest(freqs, target)
-        # 最近邻模式必须落在允许偏差内，否则仍判失败，避免"最近邻"变成无限制兜底。
-        if distance > NEAREST_TOLERANCE_MHZ:
-            raise ValueError(
-                f"目标频点 {target:g} MHz 无精确匹配，最近点偏差 {distance:g} MHz "
-                f"超过允许的 {NEAREST_TOLERANCE_MHZ:g} MHz"
-            )
-        return ProbePoint(target, values[idx], "nearest",
-                          freqs[idx], distance,
-                          f"最近邻 {freqs[idx]:g} MHz")
-
-    if mode == "interpolate":
-        right = bisect_left(freqs, target)
-        if right <= 0:
-            raise ValueError(f"目标频点 {target:g} MHz 低于 SNP 最小频率，无法插值")
-        if right >= len(freqs):
-            raise ValueError(f"目标频点 {target:g} MHz 高于 SNP 最大频率，无法插值")
-        left_idx = right - 1
-        f0, f1 = freqs[left_idx], freqs[right]
-        if math.isclose(f0, f1, rel_tol=0.0, abs_tol=1e-12):
-            raise ValueError(f"目标频点 {target:g} MHz 附近频率重复，无法插值")
-
-        weight = (target - f0) / (f1 - f0)
-        value = values[left_idx] + weight * (values[right] - values[left_idx])
-        detail = (
-            f"插值 {f0:g}({values[left_idx]:.6g} dB) → "
-            f"{f1:g}({values[right]:.6g} dB)，权重 {weight:.4f}"
+    distance, idx = _find_nearest(freqs, target)
+    if distance > FREQ_TOLERANCE_MHZ:
+        raise ValueError(
+            f"缺少目标频点 {target:g} MHz（最近点偏差 {distance:g} MHz），"
+            "精确模式不做插值"
         )
-        return ProbePoint(target, value, "interpolate", target, 0.0, detail)
-
-    raise ValueError(f"不支持的 Point Probe 模式：{mode}")
+    return ProbePoint(target, values[idx], "exact",
+                      freqs[idx], distance, f"精确命中 {freqs[idx]:g} MHz")
 
 
 def get_extreme_point(points: list[ProbePoint],
@@ -866,7 +820,6 @@ def _build_run_plan() -> dict:
         "points": points,
         "spec_plan": spec_plan,
         "extreme_mode": EXTREME_MODE,
-        "probe_mode": POINT_PROBE_MODE,
         "analysis_mode": ANALYSIS_MODE,
     }
 
@@ -948,7 +901,7 @@ def _evaluate_spec_compare(freqs: list[float], values: list[float], plan: dict,
                            die_x, die_y) -> dict:
     """对单个文件计算 Spec 变更前后的判定结果，返回明细行。"""
     points = [
-        probe_point(freqs, values, target, POINT_PROBE_MODE)
+        probe_point(freqs, values, target)
         for target in plan["targets"]
     ]
     extreme = get_extreme_point(points, mode=plan["extreme"])
@@ -984,7 +937,6 @@ def _evaluate_spec_compare(freqs: list[float], values: list[float], plan: dict,
 
 
 def process_sources(files: list[snp_vfs.SnpSourceFile],
-                    wafer_filter: set[str] | None = None,
                     progress: Callable[[int, int, str], None] | None = None,
                     plan: dict | None = None,
                     ) -> tuple[list[dict], list[dict], list[dict], list[dict],
@@ -993,7 +945,6 @@ def process_sources(files: list[snp_vfs.SnpSourceFile],
     处理统一数据源，返回 (results, details, failures, probe_rows,
     spec_records, spec_failures)。
 
-    wafer_filter 为 None 表示全部片号；否则只处理选中片号（含"未分组"）。
     plan 为 _build_run_plan() 的预计算结果，批量处理时复用以减少重复计算。
     results        每个源文件一行的 Summary 数据
     details        频段重刷的逐点明细
@@ -1009,13 +960,9 @@ def process_sources(files: list[snp_vfs.SnpSourceFile],
     plan = plan or _build_run_plan()
     spec_plan = plan["spec_plan"]
     selections = plan["selections"]
-    probe_mode = plan["probe_mode"]
     extreme_mode = plan["extreme_mode"]
     analysis_mode = plan["analysis_mode"]
     bands_by_label = plan["bands_by_label"]
-
-    if wafer_filter is not None:
-        files = [f for f in files if _wafer_id_of(f) in wafer_filter]
 
     total = len(files)
     for index, entry in enumerate(files, 1):
@@ -1049,7 +996,7 @@ def process_sources(files: list[snp_vfs.SnpSourceFile],
                     values = values_by_parameter[label]
                     for band_name, targets, spec_lower, spec_upper in bands_by_label[label]:
                         points = [
-                            probe_point(freqs, values, target, probe_mode)
+                            probe_point(freqs, values, target)
                             for target in targets
                         ]
                         band_results.append(
@@ -1063,7 +1010,7 @@ def process_sources(files: list[snp_vfs.SnpSourceFile],
                         try:
                             point = probe_point(
                                 freqs, values_by_parameter[label],
-                                target_freq, probe_mode,
+                                target_freq,
                             )
                             point_results.append((spec, label, point, None))
                         except Exception as exc:
@@ -1193,7 +1140,7 @@ def process_sources(files: list[snp_vfs.SnpSourceFile],
         parameter_names = ", ".join(item[0] for item in selections)
         row["备注"] = (
             f"{port_count}端口；{parameter_names}；{extreme_mode}；"
-            f"{PROBE_LABELS.get(probe_mode, probe_mode)}；"
+            f"{PROBE_LABELS['exact']}；"
             f"模式={ANALYSIS_MODES.get(analysis_mode, analysis_mode)}"
         )
         results.append(row)
@@ -1371,7 +1318,6 @@ def _aggregate_spec_reports(spec_plan: dict, group_reports: list[dict]) -> dict:
 
 def run_analysis(paths: list[str], output_dir: Path | None = None,
                  output_prefix: str = "SNP重测结果",
-                 wafer_filter: set[str] | None = None,
                  recursive: bool = True,
                  progress: Callable[[int, int, str], None] | None = None,
                  group_progress: Callable[[int, int, str, str, int, int], None] | None = None
@@ -1416,8 +1362,6 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
         skipped_groups = 0
         for group in source_set.groups:
             files = group.files
-            if wafer_filter is not None:
-                files = [f for f in files if _wafer_id_of(f) in wafer_filter]
             if not files:
                 skipped_groups += 1
                 continue
@@ -1433,7 +1377,7 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
                 "succeeded_groups": 0,
                 "failed_groups": 0,
                 "skipped_groups": skipped_groups,
-                "errors": source_errors + ["没有符合片号筛选条件的 SNP 文件"],
+                "errors": source_errors + ["没有找到 SNP 文件"],
                 "total": 0, "success": 0, "failed": 0,
                 "probe_count": 0, "judged": 0, "passed": 0, "yield_pct": None,
             }
@@ -1441,7 +1385,6 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
         total_files = sum(len(files) for _, files in work_units)
         total_units = len(work_units)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        suffix = "_选中片号" if wafer_filter is not None else ""
         prefix = str(output_prefix or "SNP重测结果").strip() or "SNP重测结果"
         spec_plan = plan["spec_plan"]
         override_dir = Path(output_dir) if output_dir is not None else None
@@ -1460,7 +1403,7 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
                     progress(offset + i, total_files, name)
 
             results, details, failures, probe_rows, spec_records, spec_failures = (
-                process_sources(files, wafer_filter=None, progress=_progress, plan=plan)
+                process_sources(files, progress=_progress, plan=plan)
             )
             overall_done += len(files)
 
@@ -1472,14 +1415,14 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
             if override_dir is not None:
                 target_dir = override_dir
                 stem = (
-                    f"{prefix}_{_safe_slug(group.slug)}{suffix}_{timestamp}"
+                    f"{prefix}_{_safe_slug(group.slug)}_{timestamp}"
                     if multi_group
-                    else f"{prefix}{suffix}_{timestamp}"
+                    else f"{prefix}_{timestamp}"
                 )
             else:
                 # 默认：各自 SNP 所在文件夹内生成 Excel，文件名带文件夹标识便于识别。
                 target_dir = group.output_dir
-                stem = f"{prefix}_{_safe_slug(group.slug)}{suffix}_{timestamp}"
+                stem = f"{prefix}_{_safe_slug(group.slug)}_{timestamp}"
 
             _notify_group(gi, total_units, group.label, "export", overall_done, total_files)
 
@@ -1589,9 +1532,9 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
 
 def apply_settings(settings: dict) -> None:
     """把 GUI 配置写入模块级变量（单 worker 线程，无并发冲突）。"""
-    global S_PARAMETERS, EXTREME_MODE, POINT_PROBE_MODE
+    global S_PARAMETERS, EXTREME_MODE
     global ZERO_MAGNITUDE_DB, S_PARAMETER_BANDS, BANDS
-    global ANALYSIS_MODE, POINT_LIST, POINT_OUTPUT_MODE, NEAREST_TOLERANCE_MHZ
+    global ANALYSIS_MODE, POINT_LIST, POINT_OUTPUT_MODE
     global SPEC_COMPARE_ENABLED, SPEC_COMPARE_S_PARAM
     global SPEC_COMPARE_START_MHZ, SPEC_COMPARE_END_MHZ, SPEC_COMPARE_STEP_MHZ
     global SPEC_COMPARE_EXTREME, SPEC_COMPARE_LIMIT_TYPE
@@ -1599,14 +1542,12 @@ def apply_settings(settings: dict) -> None:
 
     S_PARAMETERS = settings["S_PARAMETERS"]
     EXTREME_MODE = settings["EXTREME_MODE"]
-    POINT_PROBE_MODE = settings["POINT_PROBE_MODE"]
     ZERO_MAGNITUDE_DB = float(settings["ZERO_MAGNITUDE_DB"])
     S_PARAMETER_BANDS = settings["S_PARAMETER_BANDS"]
     BANDS = settings["BANDS"]
     ANALYSIS_MODE = settings["ANALYSIS_MODE"]
     POINT_LIST = settings["POINT_LIST"]
     POINT_OUTPUT_MODE = settings["POINT_OUTPUT_MODE"]
-    NEAREST_TOLERANCE_MHZ = float(settings["NEAREST_TOLERANCE_MHZ"])
 
     # 旧测试配置没有这些键，统一按默认关闭处理。
     SPEC_COMPARE_ENABLED = bool(settings.get("SPEC_COMPARE_ENABLED", False))

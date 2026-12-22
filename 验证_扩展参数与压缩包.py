@@ -19,6 +19,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,8 @@ import snp_vfs  # noqa: E402
 
 OUT = ROOT / "自检结果"
 WORK = OUT / "_ext_tmp"
+TEST_CONFIG = OUT / "_test_config_ext.json"
+os.environ["SNP_CONFIG_PATH"] = str(TEST_CONFIG)
 DELAYS = (5.0, 8.0)
 FREQS = [float(4000 + i) for i in range(101)]  # 4000 ~ 4100 MHz，步进 1
 
@@ -733,11 +736,10 @@ def scenario_archives_multi_lot() -> None:
     # 1) 直接添加多个压缩包（lot 路径不同）+ 正常 SNP 重刷
     core.apply_settings({
         "S_PARAMETERS": [(3, 1)], "EXTREME_MODE": "max",
-        "POINT_PROBE_MODE": "exact", "ZERO_MAGNITUDE_DB": "-300",
         "S_PARAMETER_BANDS": {"S31": [("4000_4100", 4000.0, 4100.0, 1.0, None, None)]},
         "BANDS": (("4000_4100", 4000.0, 4100.0, 1.0, None, None),),
         "ANALYSIS_MODE": "band", "POINT_LIST": [], "POINT_OUTPUT_MODE": "separate",
-        "NEAREST_TOLERANCE_MHZ": "0.05", "SPEC_COMPARE_ENABLED": False,
+        "ZERO_MAGNITUDE_DB": "-300",
     })
     paths = [str(zip_a), str(tar_b), str(pack_7z)] if ok_7z_create else [str(zip_a), str(tar_b)]
     report = core.run_analysis(paths, output_prefix="压缩包重刷")
@@ -1037,7 +1039,7 @@ def scenario_gui_ext() -> None:
 
         # 正常运行仍可单独产出正常 Excel（确认互不影响）
         calls.clear()
-        app.start_processing(None)
+        app.start_processing()
         deadline = time.time() + 120
         while app.running and time.time() < deadline:
             root.update()
@@ -1155,6 +1157,10 @@ def scenario_ext_benchmark() -> None:
 def main() -> int:
     clean_temp(WORK)
     WORK.mkdir(parents=True, exist_ok=True)
+    try:
+        TEST_CONFIG.unlink()
+    except OSError:
+        pass
     try:
         scenario_dbint_unit()
         print("-" * 70)

@@ -11,6 +11,7 @@ Spec 变更良率对比功能验证。
 from __future__ import annotations
 
 import math
+import os
 import shutil
 import sys
 import time
@@ -28,6 +29,9 @@ import snp_gui_pro as gui  # noqa: E402
 OUT = ROOT / "自检结果"
 WORK = OUT / "_spec_tmp"
 DATA = WORK / "data"
+# 隔离 GUI 配置，避免测试读写用户真实配置
+TEST_CONFIG = OUT / "_test_config_spec.json"
+os.environ["SNP_CONFIG_PATH"] = str(TEST_CONFIG)
 RESULTS: list[tuple[str, bool, str]] = []
 
 
@@ -82,7 +86,6 @@ def settings(**overrides) -> dict:
     base = {
         "S_PARAMETERS": [(3, 1)],
         "EXTREME_MODE": "min",
-        "POINT_PROBE_MODE": "exact",
         "ZERO_MAGNITUDE_DB": "-300",
         "S_PARAMETER_BANDS": {
             "S31": [("4000_4400", 4000.0, 4400.0, 1.0, -8.0, 0.0)],
@@ -91,7 +94,6 @@ def settings(**overrides) -> dict:
         "ANALYSIS_MODE": "band",
         "POINT_LIST": [],
         "POINT_OUTPUT_MODE": "separate",
-        "NEAREST_TOLERANCE_MHZ": 0.05,
         "SPEC_COMPARE_ENABLED": True,
         "SPEC_COMPARE_S_PARAM": "S31",
         "SPEC_COMPARE_START_MHZ": 3800.0,
@@ -280,14 +282,14 @@ def scenario_gui() -> None:
     # 校验失败：步进 7 不能整除
     app.spec_compare_enabled_var.set(True)
     app.spec_compare_step_var.set("7")
-    app.start_processing(None)
+    app.start_processing()
     check("GUI：非法步进弹出配置校验失败且未启动",
           not app.running and calls and calls[-1][0] == "error",
           str(calls[-1:])[:120])
     app.spec_compare_step_var.set("10")
 
     # 正常执行 GUI 全链路
-    app.start_processing(None)
+    app.start_processing()
     deadline = time.time() + 120
     while app.running and time.time() < deadline:
         root.update()
@@ -326,6 +328,10 @@ def scenario_gui() -> None:
 
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
+    try:
+        TEST_CONFIG.unlink()
+    except OSError:
+        pass
     make_data()
     print("=" * 74)
     scenario_core_upper()

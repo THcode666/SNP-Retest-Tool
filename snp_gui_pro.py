@@ -5,16 +5,16 @@ SNP 重测数据统计工具 —— 增强版图形界面。
 新增能力：
 1. 混合数据源：本地文件夹 + zip/tar/tar.gz/tgz/7z/rar，多源同时加载；
 2. 全端口 .s2p~.s8p 配置；
-3. 加载后自动识别 Wafer ID，弹出选择框，只对选中片号重刷；
-4. Point Probe 三种取值模式（精确/最近邻/插值），标记值来源；
-5. 窗口自适应屏幕大小；
-6. 心电图式 SNP 波形启动动画；
-7. 右下角署名；
-8. Spec 变更良率对比页签：按频段极值对比原/新 Spec 良率与变化；
-9. 自动识别根目录下所有含 SNP 的文件夹（任意层级），每个文件夹独立重刷，
-   结果 Excel 默认写入各自的 SNP 文件夹；
-10. 独立「dBINT / 群时延」模块：dBINT 滑窗均值极值与滤波器群时延重刷，
-    与正常 SNP 重刷分开配置、分开运行、分开输出 Excel。
+3. Point Probe 只做精确匹配（容差 1 Hz），不做最近邻/插值；
+4. 窗口自适应屏幕大小；
+5. 心电图式 SNP 波形启动动画；
+6. 右下角署名；
+7. Spec 变更良率对比页签：按频段极值对比原/新 Spec 良率与变化；
+8. 自动识别根目录下所有含 SNP 的文件夹（任意层级），每个文件夹独立重刷，
+   结果 Excel 默认写入各自的 SNP 文件夹；也可在界面指定统一输出路径；
+9. 独立「dBINT / 群时延」模块：dBINT 滑窗均值极值与滤波器群时延重刷，
+   与正常 SNP 重刷分开配置、分开运行、分开输出 Excel；
+10. 分析选项与分析配置合并为一个区域，配置自动保存，下次启动自动加载。
 
 所有控件事件只在主线程执行，处理任务放后台线程，经队列回传日志。
 """
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import json
 import logging
 import math
 import os
@@ -44,7 +45,7 @@ import snp_ext_pro as ext_core
 import snp_vfs
 
 APP_NAME = "SNP 重测数据统计工具"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 # 任务栏图标归属标识，随意改名会导致系统把窗口当成另一个程序
 APP_USER_MODEL_ID = "THcode.SNPRetestTool.2"
 
@@ -104,6 +105,34 @@ def default_output_dir() -> Path:
         if _writable(candidate):
             return candidate
     return Path.cwd()
+
+
+def config_file_path() -> Path:
+    """
+    用户配置保存位置。
+
+    默认放 %APPDATA%/SNPRetestTool/config.json（不依赖 EXE 所在目录是否可写，
+    换新版 EXE 也不会丢配置）；可用环境变量 SNP_CONFIG_PATH 指定别的文件。
+    """
+    override = os.environ.get("SNP_CONFIG_PATH", "").strip()
+    if override:
+        path = Path(override).expanduser()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return path
+
+    candidates: list[Path] = []
+    for env_name in ("APPDATA", "LOCALAPPDATA"):
+        base = os.environ.get(env_name)
+        if base:
+            candidates.append(Path(base) / "SNPRetestTool")
+    candidates.append(Path.home() / ".snp_retest_tool")
+    for folder in candidates:
+        if _writable(folder):
+            return folder / "config.json"
+    return app_dir() / "snp_retest_config.json"
 
 
 def install_crash_logging() -> Path:
@@ -293,7 +322,7 @@ class SplashScreen:
 
 
 # ============================================================================
-# 片号选择对话框
+# Point Probe 批量文本解析
 # ============================================================================
 
 def _split_point_line(line: str) -> list[str]:
@@ -413,112 +442,6 @@ def assign_point_names(parsed: list[dict], existing: list[dict]) -> list[dict]:
     return parsed
 
 
-class WaferSelector:
-    """扫描完成后弹出，勾选要重刷的片号；未识别归入"未分组"。"""
-
-    def __init__(self, parent: tk.Toplevel, wafer_counts: dict[str, int]):
-        self.parent = parent
-        self.selected: set[str] | None = None
-        self.wafer_counts = wafer_counts
-
-        self.dialog = tk.Toplevel(parent)
-        self.dialog.title("选择要重刷的片号")
-        self.dialog.transient(parent)
-        self.dialog.grab_set()
-        self.dialog.resizable(True, True)
-
-        width, height = 460, 440
-        px = parent.winfo_rootx() + (parent.winfo_width() - width) // 2
-        py = parent.winfo_rooty() + (parent.winfo_height() - height) // 2
-        self.dialog.geometry(f"{width}x{height}+{max(px, 40)}+{max(py, 40)}")
-
-        main = ttk.Frame(self.dialog, padding=14)
-        main.pack(fill="both", expand=True)
-        main.rowconfigure(2, weight=1)
-        main.columnconfigure(0, weight=1)
-
-        ttk.Label(
-            main, text=f"识别到 {len(wafer_counts)} 个片号分组",
-            font=(FONT_FAMILY, 12, "bold"),
-        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
-        ttk.Label(
-            main,
-            text="勾选需要重刷的片号；未勾选的片号不参与本次分析。",
-            foreground="#555555",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 8))
-
-        list_frame = ttk.LabelFrame(main, text="片号列表", padding=8)
-        list_frame.grid(row=2, column=0, columnspan=3, sticky="nsew")
-        list_frame.rowconfigure(0, weight=1)
-        list_frame.columnconfigure(0, weight=1)
-
-        self.canvas = tk.Canvas(list_frame, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(
-            list_frame, orient="vertical", command=self.canvas.yview
-        )
-        self.inner = ttk.Frame(self.canvas)
-        self.inner.bind(
-            "<Configure>",
-            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
-        )
-        self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
-        self.canvas.configure(yscrollcommand=scrollbar.set)
-        self.canvas.grid(row=0, column=0, sticky="nsew")
-        scrollbar.grid(row=0, column=1, sticky="ns")
-
-        self.vars: dict[str, tk.BooleanVar] = {}
-        for index, wafer in enumerate(sorted(wafer_counts)):
-            var = tk.BooleanVar(value=True)
-            self.vars[wafer] = var
-            ttk.Checkbutton(
-                self.inner,
-                text=f"{wafer}   （{wafer_counts[wafer]} 个文件）",
-                variable=var,
-            ).grid(row=index, column=0, sticky="w", pady=2)
-
-        button_frame = ttk.Frame(main)
-        button_frame.grid(row=3, column=0, columnspan=3, sticky="e", pady=(10, 0))
-        ttk.Button(
-            button_frame, text="全选", command=self._select_all
-        ).pack(side="left", padx=4)
-        ttk.Button(
-            button_frame, text="全不选", command=self._deselect_all
-        ).pack(side="left", padx=4)
-        ttk.Button(
-            button_frame, text="取消", command=self._on_cancel
-        ).pack(side="left", padx=4)
-        ttk.Button(
-            button_frame, text="确定并开始重刷",
-            command=self._on_ok, style="Accent.TButton",
-        ).pack(side="left", padx=4)
-
-        self.dialog.protocol("WM_DELETE_WINDOW", self._on_cancel)
-
-    def _select_all(self):
-        for var in self.vars.values():
-            var.set(True)
-
-    def _deselect_all(self):
-        for var in self.vars.values():
-            var.set(False)
-
-    def _on_ok(self):
-        chosen = {w for w, var in self.vars.items() if var.get()}
-        if not chosen:
-            messagebox.showwarning("未选择片号", "请至少勾选一个片号。", parent=self.dialog)
-            return
-        self.selected = chosen
-        self.dialog.destroy()
-
-    def _on_cancel(self):
-        self.selected = None
-        self.dialog.destroy()
-
-    def show(self) -> set[str] | None:
-        self.parent.wait_window(self.dialog)
-        return self.selected
-
-
 # ============================================================================
 # 日志队列
 # ============================================================================
@@ -568,23 +491,21 @@ class SnpGuiProApp:
         self.running = False
         self.closing = False
         self.source_paths: list[str] = []
-        self.wafer_counts: dict[str, int] = {}
         self.last_output_dir: Path | None = None
         # 默认 None：每个文件夹的 Excel 直接写到各自 SNP 所在文件夹；
-        # 仅测试或特殊需要时由外部赋值覆盖为统一输出目录。
+        # 界面「输出路径」留空时也为 None，填写后写到指定目录。
         self.output_dir: Path | None = None
         self.controls_to_disable: list[tuple[tk.Widget, str]] = []
 
         self.input_var = tk.StringVar()
         self.extreme_var = tk.StringVar(value="min")
-        self.probe_var = tk.StringVar(value="exact")
         self.analysis_mode_var = tk.StringVar(value="both")
         self.point_output_var = tk.StringVar(value="separate")
-        self.nearest_tol_var = tk.StringVar(value="0.05")
+        self.output_path_var = tk.StringVar()
         self.recursive_var = tk.BooleanVar(value=True)
         self.output_prefix_var = tk.StringVar(value="SNP重测结果")
         self.zero_db_var = tk.StringVar(value="-300")
-        self.status_var = tk.StringVar(value="就绪：请添加数据源并扫描片号")
+        self.status_var = tk.StringVar(value="就绪：请添加数据源并开始处理")
         self.editor_vars = {
             "parameter": tk.StringVar(),
             "band_name": tk.StringVar(),
@@ -650,6 +571,7 @@ class SnpGuiProApp:
         self._configure_window()
         self._build_ui()
         self._configure_logging()
+        self._load_config()
         self._refresh_parameter_table(select_index=0)
         self._refresh_point_table(select_index=0)
         self._refresh_dbint_table(select_index=0)
@@ -728,8 +650,8 @@ class SnpGuiProApp:
         main = ttk.Frame(self.root, padding=12)
         main.pack(fill="both", expand=True)
         main.columnconfigure(0, weight=1)
-        main.rowconfigure(3, weight=3)
-        main.rowconfigure(4, weight=2)
+        main.rowconfigure(2, weight=3)
+        main.rowconfigure(3, weight=2)
 
         header = ttk.Frame(main)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
@@ -737,15 +659,14 @@ class SnpGuiProApp:
         ttk.Label(
             header,
             text=(
-                "给根目录自动识别含 SNP 的文件夹（支持任意层级） ｜ 各自独立重刷并输出到原文件夹 ｜ "
-                "压缩包免解压直读（可多选多个 lot） ｜ 频段/频点/Spec 对比 ｜ dBINT / 群时延独立模块"
+                "自动识别含 SNP 文件夹并逐组独立输出（任意层级 / 多 lot 压缩包免解压） ｜ "
+                "频段 / 频点 / Spec 对比 ｜ dBINT / 群时延独立模块 ｜ 配置自动保存"
             ),
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(3, 0))
 
         self._build_source_section(main)
-        self._build_options_section(main)
-        self._build_parameter_section(main)
+        self._build_config_section(main)
         self._build_log_section(main)
         self._build_status_section(main)
 
@@ -776,12 +697,6 @@ class SnpGuiProApp:
         ttk.Button(
             button_bar, text="清空", command=self.clear_sources
         ).pack(side="left", padx=(0, 6))
-        ttk.Separator(button_bar, orient="vertical").pack(side="left", fill="y", padx=6)
-        self.scan_button = ttk.Button(
-            button_bar, text="扫描片号…", command=self.scan_wafers,
-            style="Accent.TButton",
-        )
-        self.scan_button.pack(side="left")
 
         list_frame = ttk.Frame(frame)
         list_frame.grid(row=1, column=0, columnspan=2, sticky="nsew")
@@ -809,110 +724,88 @@ class SnpGuiProApp:
             style="Hint.TLabel",
         ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
-        self.controls_to_disable.append((self.scan_button, "normal"))
+    def _build_config_section(self, parent):
+        """分析选项与分析配置合并为一个区域，减少重复控件，界面更紧凑。"""
+        frame = ttk.LabelFrame(parent, text="2. 分析配置", padding=8)
+        frame.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(2, weight=1)
 
-    def _build_options_section(self, parent):
-        frame = ttk.LabelFrame(parent, text="2. 分析选项", padding=10)
-        frame.grid(row=2, column=0, sticky="ew", pady=(0, 8))
-        frame.columnconfigure(8, weight=1)
-
-        # 第一行：分析模式 + 极值 + Point Probe 预设
-        ttk.Label(frame, text="分析模式：").grid(row=0, column=0, sticky="w")
-        self.analysis_mode_combo = ttk.Combobox(
-            frame, textvariable=self.analysis_mode_var,
-            values=("band", "point", "both"), state="readonly", width=8,
+        # 第一行：常用分析选项 + 保存配置 / 开始处理
+        toolbar = ttk.Frame(frame)
+        toolbar.grid(row=0, column=0, sticky="ew")
+        actions = ttk.Frame(toolbar)
+        actions.pack(side="right")
+        self.save_config_button = ttk.Button(
+            actions, text="保存配置", command=self.save_config_clicked
         )
-        self.analysis_mode_combo.grid(row=0, column=1, sticky="w", padx=(0, 12))
-        ttk.Label(
-            frame, text="band=频段　point=频点　both=两者", style="Hint.TLabel"
-        ).grid(row=0, column=2, columnspan=3, sticky="w")
-
-        ttk.Label(frame, text="极值：").grid(row=0, column=5, sticky="w")
-        self.extreme_combo = ttk.Combobox(
-            frame, textvariable=self.extreme_var, values=("min", "max"),
-            state="readonly", width=7,
-        )
-        self.extreme_combo.grid(row=0, column=6, sticky="w", padx=(0, 12))
-
-        ttk.Label(frame, text="取值预设：").grid(row=0, column=7, sticky="w")
-        self.probe_combo = ttk.Combobox(
-            frame, textvariable=self.probe_var,
-            values=("exact", "nearest", "interpolate"),
-            state="readonly", width=12,
-        )
-        self.probe_combo.grid(row=0, column=8, sticky="w", padx=(0, 6))
-        ttk.Label(
-            frame, text="exact=精确　nearest=最近邻　interpolate=插值",
-            style="Hint.TLabel",
-        ).grid(row=0, column=9, columnspan=2, sticky="w")
-
-        # 第二行：最近邻容差 + 递归 + 输出方式 + 前缀
-        ttk.Label(frame, text="最近邻容差(MHz)：").grid(row=1, column=0, sticky="w", pady=(8, 0))
-        self.nearest_tol_entry = ttk.Entry(
-            frame, textvariable=self.nearest_tol_var, width=9
-        )
-        self.nearest_tol_entry.grid(row=1, column=1, sticky="w", pady=(8, 0))
-
-        self.recursive_check = ttk.Checkbutton(
-            frame, text="递归扫描子目录/包内路径", variable=self.recursive_var
-        )
-        self.recursive_check.grid(row=1, column=2, columnspan=2, sticky="w", pady=(8, 0))
-
-        ttk.Label(frame, text="频点输出：").grid(row=1, column=4, sticky="e", pady=(8, 0))
-        self.point_output_combo = ttk.Combobox(
-            frame, textvariable=self.point_output_var,
-            values=("separate", "combined"), state="readonly", width=10,
-        )
-        self.point_output_combo.grid(row=1, column=5, sticky="w", padx=(0, 6), pady=(8, 0))
-        ttk.Label(
-            frame, text="separate=独立 Point_Probe 表　combined=并入 Summary",
-            style="Hint.TLabel",
-        ).grid(row=1, column=6, columnspan=4, sticky="w", pady=(8, 0))
-
-        # 第三行：前缀 + 零幅值 + 开始按钮
-        ttk.Label(frame, text="Excel 前缀：").grid(row=2, column=0, sticky="w", pady=(8, 0))
-        self.prefix_entry = ttk.Entry(
-            frame, textvariable=self.output_prefix_var, width=22
-        )
-        self.prefix_entry.grid(row=2, column=1, sticky="w", pady=(8, 0))
-
-        ttk.Label(frame, text="零幅值(dB)：").grid(row=2, column=2, sticky="e", pady=(8, 0))
-        self.zero_entry = ttk.Entry(frame, textvariable=self.zero_db_var, width=9)
-        self.zero_entry.grid(row=2, column=3, sticky="w", pady=(8, 0))
-
+        self.save_config_button.pack(side="left", padx=(0, 8))
         self.start_button = ttk.Button(
-            frame, text="开始处理", command=self.start_processing,
+            actions, text="开始处理", command=self.start_processing,
             style="Accent.TButton",
         )
-        self.start_button.grid(row=2, column=4, sticky="w", padx=(12, 0), pady=(8, 0))
+        self.start_button.pack(side="left")
 
-        self.controls_to_disable.extend([
-            (self.analysis_mode_combo, "readonly"),
-            (self.extreme_combo, "readonly"),
-            (self.probe_combo, "readonly"),
-            (self.point_output_combo, "readonly"),
-            (self.recursive_check, "normal"),
-            (self.prefix_entry, "normal"),
-            (self.zero_entry, "normal"),
-            (self.nearest_tol_entry, "normal"),
-        ])
+        left = ttk.Frame(toolbar)
+        left.pack(side="left", fill="x", expand=True)
+        ttk.Label(left, text="分析模式：").pack(side="left")
+        self.analysis_mode_combo = ttk.Combobox(
+            left, textvariable=self.analysis_mode_var,
+            values=("band", "point", "both"), state="readonly", width=7,
+        )
+        self.analysis_mode_combo.pack(side="left")
+        ttk.Label(
+            left, text="band=频段　point=频点　both=两者", style="Hint.TLabel"
+        ).pack(side="left", padx=(4, 12))
 
-    def _build_parameter_section(self, parent):
-        """频段配置与频点清单放在 Notebook 页签里，纵向空间利用率更高。"""
-        frame = ttk.LabelFrame(parent, text="3. 分析配置", padding=8)
-        frame.grid(row=3, column=0, sticky="nsew", pady=(0, 8))
-        frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
+        self.recursive_check = ttk.Checkbutton(
+            left, text="递归扫描子目录/包内路径", variable=self.recursive_var
+        )
+        self.recursive_check.pack(side="left", padx=(0, 12))
+
+        ttk.Label(left, text="频点输出：").pack(side="left")
+        self.point_output_combo = ttk.Combobox(
+            left, textvariable=self.point_output_var,
+            values=("separate", "combined"), state="readonly", width=10,
+        )
+        self.point_output_combo.pack(side="left")
+        ttk.Label(
+            left, text="separate=独立表　combined=并入 Summary",
+            style="Hint.TLabel",
+        ).pack(side="left", padx=(4, 0))
+
+        # 第二行：输出路径（留空 = 各 SNP 原文件夹）
+        path_row = ttk.Frame(frame)
+        path_row.grid(row=1, column=0, sticky="ew", pady=(8, 6))
+        path_row.columnconfigure(1, weight=1)
+        ttk.Label(path_row, text="输出路径：").grid(row=0, column=0, sticky="w")
+        self.output_path_entry = ttk.Entry(
+            path_row, textvariable=self.output_path_var
+        )
+        self.output_path_entry.grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        self.browse_output_button = ttk.Button(
+            path_row, text="选择文件夹…", command=self.browse_output_dir
+        )
+        self.browse_output_button.grid(row=0, column=2, padx=(0, 6))
+        self.default_output_button = ttk.Button(
+            path_row, text="恢复默认（原文件夹）", command=self.clear_output_dir
+        )
+        self.default_output_button.grid(row=0, column=3, padx=(0, 8))
+        ttk.Label(
+            path_row,
+            text="留空 = 输出到各 SNP / 压缩包原文件夹",
+            style="Hint.TLabel",
+        ).grid(row=0, column=4, sticky="w")
 
         self.config_notebook = ttk.Notebook(frame)
-        self.config_notebook.grid(row=0, column=0, sticky="nsew")
+        self.config_notebook.grid(row=2, column=0, sticky="nsew")
 
         band_tab = ttk.Frame(self.config_notebook, padding=6)
         point_tab = ttk.Frame(self.config_notebook, padding=6)
         spec_tab = ttk.Frame(self.config_notebook, padding=6)
         ext_tab = ttk.Frame(self.config_notebook, padding=6)
-        self.config_notebook.add(band_tab, text=" 频段重刷配置 ")
-        self.config_notebook.add(point_tab, text=" 频点清单 Point Probe ")
+        self.config_notebook.add(band_tab, text=" 频段重刷 ")
+        self.config_notebook.add(point_tab, text=" 频点清单 ")
         self.config_notebook.add(spec_tab, text=" Spec 变更良率对比 ")
         self.config_notebook.add(ext_tab, text=" dBINT / 群时延（独立模块） ")
 
@@ -921,9 +814,19 @@ class SnpGuiProApp:
         self._build_spec_compare_tab(spec_tab)
         self._build_ext_tab(ext_tab)
 
+        self.controls_to_disable.extend([
+            (self.analysis_mode_combo, "readonly"),
+            (self.point_output_combo, "readonly"),
+            (self.recursive_check, "normal"),
+            (self.output_path_entry, "normal"),
+            (self.browse_output_button, "normal"),
+            (self.default_output_button, "normal"),
+            (self.save_config_button, "normal"),
+        ])
+
     def _build_band_tab(self, parent):
         parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(1, weight=1)
+        parent.rowconfigure(2, weight=1)
 
         ttk.Label(
             parent,
@@ -933,6 +836,31 @@ class SnpGuiProApp:
             ),
             style="Hint.TLabel",
         ).grid(row=0, column=0, columnspan=7, sticky="w", pady=(0, 6))
+
+        # 频段极值只作用于本页的频段重刷；dBINT / Spec 对比各自另有极值设置。
+        band_bar = ttk.Frame(parent)
+        band_bar.grid(row=1, column=0, columnspan=7, sticky="w", pady=(0, 6))
+        ttk.Label(band_bar, text="频段极值：").pack(side="left")
+        self.extreme_combo = ttk.Combobox(
+            band_bar, textvariable=self.extreme_var, values=("min", "max"),
+            state="readonly", width=7,
+        )
+        self.extreme_combo.pack(side="left", padx=(0, 14))
+        ttk.Label(band_bar, text="Excel 前缀：").pack(side="left")
+        self.prefix_entry = ttk.Entry(
+            band_bar, textvariable=self.output_prefix_var, width=20
+        )
+        self.prefix_entry.pack(side="left", padx=(0, 14))
+        ttk.Label(band_bar, text="零幅值(dB)：").pack(side="left")
+        self.zero_entry = ttk.Entry(
+            band_bar, textvariable=self.zero_db_var, width=8
+        )
+        self.zero_entry.pack(side="left")
+        self.controls_to_disable.extend([
+            (self.extreme_combo, "readonly"),
+            (self.prefix_entry, "normal"),
+            (self.zero_entry, "normal"),
+        ])
 
         columns = ("param", "band", "start", "end", "step", "lower", "upper")
         self.param_tree = ttk.Treeview(
@@ -947,12 +875,12 @@ class SnpGuiProApp:
         for col in columns:
             self.param_tree.heading(col, text=headings[col][0])
             self.param_tree.column(col, width=headings[col][1], anchor="w")
-        self.param_tree.grid(row=1, column=0, columnspan=7, sticky="nsew")
+        self.param_tree.grid(row=2, column=0, columnspan=7, sticky="nsew")
         self.param_tree.bind("<<TreeviewSelect>>", self._on_parameter_selected)
         self.controls_to_disable.append((self.param_tree, "normal"))
 
         editor = ttk.Frame(parent)
-        editor.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(8, 0))
+        editor.grid(row=3, column=0, columnspan=7, sticky="ew", pady=(8, 0))
         fields = [
             ("parameter", "S 参数", 9), ("band_name", "频段名称", 14),
             ("start", "起始", 9), ("end", "结束", 9), ("step", "步进", 7),
@@ -965,7 +893,7 @@ class SnpGuiProApp:
             ).grid(row=0, column=index * 2 + 1, sticky="w", padx=(0, 8))
 
         ops = ttk.Frame(parent)
-        ops.grid(row=3, column=0, columnspan=7, sticky="w", pady=(8, 0))
+        ops.grid(row=4, column=0, columnspan=7, sticky="w", pady=(8, 0))
         for text, command in [
             ("添加为新行", self.add_parameter_row),
             ("更新选中行", self.update_parameter_row),
@@ -984,8 +912,8 @@ class SnpGuiProApp:
         ttk.Label(
             parent,
             text=(
-                "每行 = 一个指定目标频点。S参数留空表示沿用全局配置；"
-                "Spec 上下限留空表示该频点不参与 Pass/Fail 判定。"
+                "每行 = 一个指定目标频点，仅做精确匹配（容差 1 Hz），目标频点缺失即该点失败。"
+                "S参数留空表示沿用全部已配置 S 参数；Spec 上下限留空表示不参与判定。"
             ),
             style="Hint.TLabel",
         ).grid(row=0, column=0, columnspan=5, sticky="w", pady=(0, 6))
@@ -1040,8 +968,8 @@ class SnpGuiProApp:
         ttk.Label(
             parent,
             text=(
-                "按频段逐点取极值后，分别用原 Spec 与新 Spec 判定同一批 die，"
-                "输出两者良率及变化。取值方式沿用上方「取值预设 / 最近邻容差」。"
+                "按频段逐点精确取值（容差 1 Hz）后取极值，分别用原 Spec 与新 Spec 判定同一批 die，"
+                "输出两者良率及变化。"
             ),
             style="Hint.TLabel",
         ).grid(row=0, column=0, sticky="w", pady=(0, 6))
@@ -1347,7 +1275,7 @@ class SnpGuiProApp:
             self.spec_compare_param_var.set(labels[0] if labels else "")
 
     def _build_log_section(self, parent):
-        frame = ttk.LabelFrame(parent, text="4. 运行日志", padding=8)
+        frame = ttk.LabelFrame(parent, text="3. 运行日志", padding=8)
         frame.grid(row=4, column=0, sticky="nsew")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
@@ -1456,7 +1384,6 @@ class SnpGuiProApp:
 
     def clear_sources(self):
         self.source_paths.clear()
-        self.wafer_counts.clear()
         self._refresh_source_list()
 
     def _refresh_source_list(self):
@@ -1472,42 +1399,6 @@ class SnpGuiProApp:
             else:
                 kind = "未知"
             self.source_list.insert("end", f"[{kind}] {path}")
-
-    def scan_wafers(self):
-        if not self.source_paths:
-            messagebox.showwarning(
-                "无数据源", "请先添加 SNP 文件、文件夹或压缩包。", parent=self.root
-            )
-            return
-        if self.running:
-            return
-
-        self.status_var.set("正在扫描 SNP 文件夹与片号…")
-        self.scan_button.configure(state="disabled")
-        self.root.update_idletasks()
-
-        # Tk 变量只能在主线程读取，worker 里读取会抛主循环异常。
-        source_paths = list(self.source_paths)
-        recursive = self.recursive_var.get()
-
-        def worker():
-            try:
-                with snp_vfs.SourceSet(source_paths, recursive=recursive) as source_set:
-                    counts: dict[str, int] = {}
-                    for entry in source_set.files:
-                        wafer = core.detect_wafer_id(entry.wafer_path)
-                        counts[wafer] = counts.get(wafer, 0) + 1
-                    self.event_queue.put(("wafers", {
-                        "counts": counts,
-                        "errors": source_set.errors,
-                        "group_count": len(source_set.groups),
-                    }))
-            except Exception as exc:
-                self.event_queue.put(("wafers", {
-                    "counts": {}, "errors": [str(exc)], "group_count": 0,
-                }))
-
-        threading.Thread(target=worker, name="SNP-Wafer-Scan", daemon=True).start()
 
     # -------------------------- 参数表操作 --------------------------
     def _refresh_parameter_table(self, select_index=None):
@@ -2048,6 +1939,205 @@ class SnpGuiProApp:
         self.status_var.set(f"频点清单已导出：{path}")
         messagebox.showinfo("导出完成", f"已导出 {len(self.point_rows)} 个频点。", parent=self.root)
 
+    # -------------------------- 输出路径与配置保存 --------------------------
+    def browse_output_dir(self):
+        initial = self.output_path_var.get().strip()
+        if not initial and self.last_output_dir:
+            initial = str(self.last_output_dir)
+        folder = filedialog.askdirectory(
+            title="选择输出目录（留空则输出到原 SNP 文件夹）",
+            initialdir=initial or None,
+            parent=self.root,
+        )
+        if folder:
+            self.output_path_var.set(folder)
+            self.output_dir = Path(folder)
+
+    def clear_output_dir(self):
+        """恢复默认：不指定输出路径，写回各 SNP / 压缩包所在文件夹。"""
+        self.output_path_var.set("")
+        self.output_dir = None
+
+    def _resolve_output_dir(self) -> Path | None:
+        text = self.output_path_var.get().strip().strip('"')
+        if text:
+            return Path(text).expanduser()
+        # 兼容外部直接赋值 app.output_dir 的调用方式
+        return self.output_dir
+
+    def _validate_output_dir(self, output_dir: Path | None) -> bool:
+        if output_dir is None:
+            return True
+        if not _writable(output_dir):
+            messagebox.showerror(
+                "输出路径不可写",
+                f"无法写入输出目录：\n{output_dir}\n请重新选择路径，或留空使用原 SNP 文件夹。",
+                parent=self.root,
+            )
+            return False
+        return True
+
+    @staticmethod
+    def _clean_config_rows(raw, template: dict) -> list[dict] | None:
+        """把配置里的行整理成完整字段的字符串字典；格式不对返回 None。"""
+        if not isinstance(raw, list):
+            return None
+        rows: list[dict] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            row = {}
+            for key, default in template.items():
+                value = item.get(key, default)
+                row[key] = "" if value is None else str(value)
+            rows.append(row)
+        return rows or None
+
+    def _config_snapshot(self) -> dict:
+        return {
+            "version": 1,
+            "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "parameter_rows": [dict(row) for row in self.parameter_rows],
+            "point_rows": [dict(row) for row in self.point_rows],
+            "analysis_mode": self.analysis_mode_var.get(),
+            "point_output": self.point_output_var.get(),
+            "extreme": self.extreme_var.get(),
+            "recursive": bool(self.recursive_var.get()),
+            "output_prefix": self.output_prefix_var.get(),
+            "zero_db": self.zero_db_var.get(),
+            "output_path": self.output_path_var.get().strip(),
+            "spec_compare": {
+                "enabled": bool(self.spec_compare_enabled_var.get()),
+                "param": self.spec_compare_param_var.get(),
+                "start": self.spec_compare_start_var.get(),
+                "end": self.spec_compare_end_var.get(),
+                "step": self.spec_compare_step_var.get(),
+                "extreme": self.spec_compare_extreme_var.get(),
+                "limit": self.spec_compare_limit_var.get(),
+                "old_spec": self.spec_compare_old_var.get(),
+                "new_spec": self.spec_compare_new_var.get(),
+            },
+            "dbint_enabled": bool(self.ext_dbint_enabled_var.get()),
+            "gd_enabled": bool(self.ext_gd_enabled_var.get()),
+            "dbint_rows": [dict(row) for row in self.dbint_rows],
+            "gd_rows": [dict(row) for row in self.gd_rows],
+            "ext_prefix": self.ext_prefix_var.get(),
+        }
+
+    def _apply_config(self, data: dict) -> None:
+        if not isinstance(data, dict):
+            raise ValueError("配置文件内容不是 JSON 对象")
+
+        rows = self._clean_config_rows(data.get("parameter_rows"), DEFAULT_PARAMETER_ROWS[0])
+        if rows:
+            self.parameter_rows = rows
+        rows = self._clean_config_rows(data.get("point_rows"), DEFAULT_POINT_ROWS[0])
+        if rows:
+            self.point_rows = rows
+
+        mode = str(data.get("analysis_mode", "")).strip()
+        if mode in {"band", "point", "both"}:
+            self.analysis_mode_var.set(mode)
+        point_output = str(data.get("point_output", "")).strip()
+        if point_output in {"separate", "combined"}:
+            self.point_output_var.set(point_output)
+        extreme = str(data.get("extreme", "")).strip()
+        if extreme in {"min", "max"}:
+            self.extreme_var.set(extreme)
+        if "recursive" in data:
+            self.recursive_var.set(bool(data.get("recursive")))
+        if isinstance(data.get("output_prefix"), str):
+            self.output_prefix_var.set(data["output_prefix"])
+        if data.get("zero_db") not in (None, ""):
+            self.zero_db_var.set(str(data["zero_db"]))
+        output_path = str(data.get("output_path") or "").strip()
+        self.output_path_var.set(output_path)
+        self.output_dir = Path(output_path).expanduser() if output_path else None
+
+        spec = data.get("spec_compare")
+        if isinstance(spec, dict):
+            self.spec_compare_enabled_var.set(bool(spec.get("enabled")))
+            if str(spec.get("param", "")).strip():
+                self.spec_compare_param_var.set(str(spec["param"]).strip().upper())
+            for key, var in (
+                ("start", self.spec_compare_start_var),
+                ("end", self.spec_compare_end_var),
+                ("step", self.spec_compare_step_var),
+                ("old_spec", self.spec_compare_old_var),
+                ("new_spec", self.spec_compare_new_var),
+            ):
+                if spec.get(key) not in (None, ""):
+                    var.set(str(spec[key]))
+            if spec.get("extreme") in {"max", "min"}:
+                self.spec_compare_extreme_var.set(spec["extreme"])
+            if spec.get("limit") in {"upper", "lower"}:
+                self.spec_compare_limit_var.set(spec["limit"])
+
+        if "dbint_enabled" in data:
+            self.ext_dbint_enabled_var.set(bool(data.get("dbint_enabled")))
+        if "gd_enabled" in data:
+            self.ext_gd_enabled_var.set(bool(data.get("gd_enabled")))
+        rows = self._clean_config_rows(data.get("dbint_rows"), DEFAULT_DBINT_ROWS[0])
+        if rows:
+            for row in rows:
+                if row.get("extreme") not in {"max", "min"}:
+                    row["extreme"] = "max"
+            self.dbint_rows = rows
+        rows = self._clean_config_rows(data.get("gd_rows"), DEFAULT_GD_ROWS[0])
+        if rows:
+            for row in rows:
+                if row.get("stat") not in {"max", "min", "mean", "pp"}:
+                    row["stat"] = "max"
+            self.gd_rows = rows
+        if isinstance(data.get("ext_prefix"), str):
+            self.ext_prefix_var.set(data["ext_prefix"])
+
+    def save_config(self, silent: bool = False) -> bool:
+        """把当前全部配置写入 JSON；silent=True 用于自动保存，不弹窗。"""
+        path = config_file_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_name(path.name + ".tmp")
+            temp.write_text(
+                json.dumps(self._config_snapshot(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(temp, path)
+        except OSError as exc:
+            if not silent:
+                messagebox.showerror(
+                    "保存配置失败", f"无法写入配置文件：\n{path}\n{exc}",
+                    parent=self.root,
+                )
+            return False
+        if not silent:
+            self._append_log(f"配置已保存：{path}")
+            self.status_var.set("配置已保存")
+            messagebox.showinfo(
+                "配置已保存",
+                f"当前配置已保存：\n{path}\n下次启动会自动加载。",
+                parent=self.root,
+            )
+        return True
+
+    def save_config_clicked(self):
+        self.save_config(silent=False)
+
+    def _load_config(self) -> bool:
+        path = config_file_path()
+        if not path.is_file():
+            return False
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("配置格式无效")
+            self._apply_config(data)
+        except (OSError, ValueError, TypeError) as exc:
+            self._append_log(f"读取上次配置失败，已使用默认配置：{exc}（{path}）")
+            return False
+        self._append_log(f"已加载上次保存的配置：{path}")
+        return True
+
     # -------------------------- 处理流程 --------------------------
     def _build_core_settings(self) -> dict:
         selections: dict[str, list[tuple]] = {}
@@ -2090,14 +2180,12 @@ class SnpGuiProApp:
         return {
             "S_PARAMETERS": pairs,
             "EXTREME_MODE": self.extreme_var.get(),
-            "POINT_PROBE_MODE": self.probe_var.get(),
             "ZERO_MAGNITUDE_DB": self.zero_db_var.get(),
             "S_PARAMETER_BANDS": selections,
             "BANDS": bands,
             "ANALYSIS_MODE": self.analysis_mode_var.get(),
             "POINT_LIST": point_list,
             "POINT_OUTPUT_MODE": self.point_output_var.get(),
-            "NEAREST_TOLERANCE_MHZ": self.nearest_tol_var.get(),
             "SPEC_COMPARE_ENABLED": bool(self.spec_compare_enabled_var.get()),
             "SPEC_COMPARE_S_PARAM": self.spec_compare_param_var.get().strip().upper(),
             "SPEC_COMPARE_START_MHZ": self.spec_compare_start_var.get().strip(),
@@ -2118,7 +2206,7 @@ class SnpGuiProApp:
             "GD_ITEMS": [dict(row) for row in self.gd_rows],
         }
 
-    def start_processing(self, wafer_filter: set[str] | None = None):
+    def start_processing(self):
         if self.running:
             return
 
@@ -2137,12 +2225,18 @@ class SnpGuiProApp:
             messagebox.showerror("配置校验失败", str(exc), parent=self.root)
             return
 
+        output_dir = self._resolve_output_dir()
+        if not self._validate_output_dir(output_dir):
+            return
+        self.output_dir = output_dir
+        self.save_config(silent=True)
+
         self._set_running(True)
         self._append_log("─" * 76)
         self._append_log(
             f"开始分析：{len(self.source_paths)} 个数据源，"
             f"模式={core.ANALYSIS_MODES.get(settings['ANALYSIS_MODE'], settings['ANALYSIS_MODE'])}，"
-            f"频点 {len(settings['POINT_LIST'])} 个，取值={settings['POINT_PROBE_MODE']}"
+            f"频点 {len(settings['POINT_LIST'])} 个（精确匹配）"
         )
         if self.output_dir is None:
             self._append_log("输出位置：各 SNP 所在文件夹（每个文件夹独立生成一份 Excel）")
@@ -2195,7 +2289,6 @@ class SnpGuiProApp:
                         paths=paths,
                         output_dir=output_dir,
                         output_prefix=prefix,
-                        wafer_filter=wafer_filter,
                         recursive=recursive,
                         progress=on_file_progress,
                         group_progress=on_group_progress,
@@ -2230,6 +2323,12 @@ class SnpGuiProApp:
         except Exception as exc:
             messagebox.showerror("扩展配置校验失败", str(exc), parent=self.root)
             return
+
+        output_dir = self._resolve_output_dir()
+        if not self._validate_output_dir(output_dir):
+            return
+        self.output_dir = output_dir
+        self.save_config(silent=True)
 
         self._set_running(True)
         self._append_log("─" * 76)
@@ -2332,7 +2431,6 @@ class SnpGuiProApp:
             except Exception:
                 pass
         self.start_button.configure(state="disabled" if running else "normal")
-        self.scan_button.configure(state="disabled" if running else "normal")
 
     def _poll_events(self):
         if self.closing:
@@ -2344,8 +2442,6 @@ class SnpGuiProApp:
                     self._append_log(payload)
                 elif kind == "progress":
                     self.status_var.set(payload)
-                elif kind == "wafers":
-                    self._handle_wafers(payload)
                 elif kind == "done":
                     self._processing_done(payload)
                 elif kind == "ext_done":
@@ -2353,36 +2449,6 @@ class SnpGuiProApp:
         except queue.Empty:
             pass
         self.root.after(80, self._poll_events)
-
-    def _handle_wafers(self, payload: dict):
-        self.scan_button.configure(state="normal")
-        counts = payload.get("counts", {})
-        for error in payload.get("errors", []):
-            self._append_log(f"扫描提示：{error}")
-
-        if not counts:
-            messagebox.showwarning(
-                "未发现 SNP 文件",
-                "在所选数据源中没有找到 .s2p ~ .s8p 文件。\n请检查路径与递归选项。",
-                parent=self.root,
-            )
-            self.status_var.set("未发现 SNP 文件")
-            return
-
-        self.wafer_counts = counts
-        group_count = payload.get("group_count") or 0
-        self._append_log(
-            f"片号扫描完成：{len(counts)} 组，共 {sum(counts.values())} 个文件"
-            + (f"，来自 {group_count} 个含 SNP 的文件夹/压缩包" if group_count else "")
-        )
-        self.status_var.set(f"已识别 {len(counts)} 个片号，等待选择")
-        selector = WaferSelector(self.root, counts)
-        selected = selector.show()
-        if selected is None:
-            self.status_var.set("已取消片号选择")
-            return
-        self.status_var.set(f"已选择 {len(selected)} 个片号，开始重刷")
-        self.start_processing(wafer_filter=selected)
 
     def _processing_done(self, report: dict):
         self._set_running(False)
@@ -2753,6 +2819,7 @@ class SnpGuiProApp:
             ):
                 return
         self.closing = True
+        self.save_config(silent=True)
         self.root.destroy()
 
 

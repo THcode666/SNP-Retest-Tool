@@ -10,8 +10,8 @@
   3. 重复运行不覆盖旧结果、重叠数据源去重
   4. 直接选单文件按所在文件夹分组；片号从父目录识别
   5. 根目录内压缩包独立成组并输出到压缩包所在目录
-  6. 片号筛选、单组导出失败隔离、统一输出目录兼容模式
-  7. GUI 默认输出位置 + 扫描片号（跨线程读取修复）
+  6. 单组导出失败隔离、统一输出目录兼容模式
+  7. GUI 默认输出位置（无片号扫描）
   8. 1000 个文件 / 50 个文件夹大数据量基准
 """
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import gc
 import math
+import os
 import shutil
 import sys
 import time
@@ -38,6 +39,8 @@ import snp_vfs  # noqa: E402
 SOURCE = ROOT / "示例数据"
 OUT = ROOT / "自检结果"
 WORK = OUT / "_group_tmp"
+TEST_CONFIG = OUT / "_test_config_group.json"
+os.environ["SNP_CONFIG_PATH"] = str(TEST_CONFIG)
 RESULTS: list[tuple[str, bool, str]] = []
 
 GOOD1 = SOURCE / "WAFER01" / "WAFER01_site_12_7.s4p"
@@ -57,7 +60,6 @@ def base_settings(**overrides) -> dict:
     s = {
         "S_PARAMETERS": [(3, 1), (3, 2)],
         "EXTREME_MODE": "min",
-        "POINT_PROBE_MODE": "exact",
         "ZERO_MAGNITUDE_DB": "-300",
         "S_PARAMETER_BANDS": {
             "S31": [("4000_4400", 4000.0, 4400.0, 10.0, -8.0, 0.0)],
@@ -72,7 +74,6 @@ def base_settings(**overrides) -> dict:
              "spec_lower": -8.0, "spec_upper": 0.0},
         ],
         "POINT_OUTPUT_MODE": "separate",
-        "NEAREST_TOLERANCE_MHZ": 0.05,
         "SPEC_COMPARE_ENABLED": False,
     }
     s.update(overrides)
@@ -310,35 +311,6 @@ def scenario_archive_in_root() -> None:
           f"xlsx={len(xlsx_under(root))}")
 
 
-def scenario_wafer_filter() -> None:
-    base = WORK / "filter"
-    root = base / "SNP"
-    g_a = root / "LOT1" / "WAFER31" / "01"
-    copy_file(GOOD1, g_a, "WAFER31_site_1_1.s4p")
-    g_b = root / "LOT2" / "WAFER32" / "02"
-    copy_file(MIX_FAIL, g_b, "WAFER32_site_13_7.s4p")
-
-    apply_settings(base_settings())
-    report = core.run_analysis(paths=[str(root)], output_prefix="筛选",
-                               wafer_filter={"WAFER32"})
-    check("片号筛选只处理命中的文件夹并跳过其余组",
-          report["status"] == "success" and report["group_count"] == 1
-          and report["skipped_groups"] == 1 and report["total"] == 1
-          and report["yield_pct"] == 0.0,
-          f"groups={report['group_count']} skipped={report['skipped_groups']} total={report['total']}")
-    check("未命中文件夹不产生 Excel，命中文件夹正常输出",
-          not xlsx_under(g_a) and len(xlsx_under(g_b)) == 1,
-          f"a={len(xlsx_under(g_a))} b={len(xlsx_under(g_b))}")
-
-    report_none = core.run_analysis(paths=[str(root)], output_prefix="筛选无",
-                                    wafer_filter={"NOT_EXIST"})
-    check("筛选无命中返回 no_data 且不产生文件",
-          report_none["status"] == "no_data"
-          and not report_none.get("output_paths")
-          and len(xlsx_under(g_b)) == 1,
-          f"status={report_none['status']}")
-
-
 def scenario_failure_isolation(root: Path) -> None:
     base = WORK / "nested"
     before = len(xlsx_under(base))
@@ -409,22 +381,10 @@ def scenario_gui_default() -> None:
     orig_info = gui.messagebox.showinfo
     orig_warn = gui.messagebox.showwarning
     orig_err = gui.messagebox.showerror
-    orig_selector = gui.WaferSelector
     gui.messagebox.showinfo = lambda *a, **k: calls.append(("info", str(a[0]), str(a[1])))
     gui.messagebox.showwarning = lambda *a, **k: calls.append(("warning", str(a[0]), str(a[1])))
     gui.messagebox.showerror = lambda *a, **k: calls.append(("error", str(a[0]), str(a[1])))
 
-    selector_seen: list[dict] = []
-
-    class FakeSelector:
-        def __init__(self, parent, counts):
-            selector_seen.append(dict(counts))
-            self.selected = None
-
-        def show(self):
-            return self.selected
-
-    gui.WaferSelector = FakeSelector
     root = tk.Tk()
     root.withdraw()
     try:
@@ -434,27 +394,8 @@ def scenario_gui_default() -> None:
         apply_settings(base_settings())
         app._add_paths([str(root_dir)])
 
-        # 扫描片号：不能跨线程读 Tk 变量，且能统计分组数
-        app.scan_wafers()
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            root.update()
-            if selector_seen and app.scan_button.cget("state") == "normal":
-                break
-            time.sleep(0.02)
-        for _ in range(10):
-            root.update()
-            time.sleep(0.02)
-        check("扫描片号在后台线程正常完成（无跨线程异常）",
-              bool(selector_seen) and set(selector_seen[0]) == {"WAFER41", "WAFER42"},
-              str(selector_seen))
-        log_text = app.log_text.get("1.0", "end")
-        check("扫描日志给出文件夹数量",
-              "片号扫描完成" in log_text and "2 个含 SNP 的文件夹" in log_text,
-              log_text.strip().splitlines()[-1] if log_text.strip() else "")
-
         # 默认按文件夹输出完整 GUI 链路
-        app.start_processing(None)
+        app.start_processing()
         deadline = time.time() + 180
         while app.running and time.time() < deadline:
             root.update()
@@ -499,7 +440,6 @@ def scenario_gui_default() -> None:
         gui.messagebox.showinfo = orig_info
         gui.messagebox.showwarning = orig_warn
         gui.messagebox.showerror = orig_err
-        gui.WaferSelector = orig_selector
 
 
 def make_mini_snp_text(s31_value: float = -4.0, s32_value: float = -3.0) -> str:
@@ -612,6 +552,10 @@ def main() -> int:
     if WORK.exists():
         shutil.rmtree(WORK, ignore_errors=True)
     WORK.mkdir(parents=True, exist_ok=True)
+    try:
+        TEST_CONFIG.unlink()
+    except OSError:
+        pass
 
     print("=" * 74)
     root = scenario_nested_default_output()
@@ -621,8 +565,6 @@ def main() -> int:
     scenario_single_file_grouping()
     print("-" * 74)
     scenario_archive_in_root()
-    print("-" * 74)
-    scenario_wafer_filter()
     print("-" * 74)
     scenario_failure_isolation(root)
     print("-" * 74)

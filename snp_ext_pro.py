@@ -1050,7 +1050,6 @@ def _aggregate_verdict(results: list[dict], column: str) -> tuple[int, int, floa
 
 def run_ext_analysis(paths: list[str], output_dir: Path | None = None,
                      output_prefix: str = "扩展重测结果",
-                     wafer_filter: set[str] | None = None,
                      recursive: bool = True,
                      progress: Callable[[int, int, str], None] | None = None,
                      group_progress: Callable[
@@ -1102,24 +1101,19 @@ def run_ext_analysis(paths: list[str], output_dir: Path | None = None,
         skipped_groups = 0
         for group in source_set.groups:
             files = group.files
-            if wafer_filter is not None:
-                files = [f for f in files if _wafer_id_of(f) in wafer_filter]
             if not files:
                 skipped_groups += 1
                 continue
             work_units.append((group, files))
 
         if not work_units:
-            report = _empty_report(
-                "no_data", source_errors + ["没有符合片号筛选条件的 SNP 文件"]
-            )
+            report = _empty_report("no_data", source_errors + ["没有找到 SNP 文件"])
             report["skipped_groups"] = skipped_groups
             return report
 
         total_files = sum(len(files) for _, files in work_units)
         total_units = len(work_units)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        suffix = "_选中片号" if wafer_filter is not None else ""
         prefix = str(output_prefix or "扩展重测结果").strip() or "扩展重测结果"
         override_dir = Path(output_dir) if output_dir is not None else None
         multi_group = total_units > 1
@@ -1144,13 +1138,13 @@ def run_ext_analysis(paths: list[str], output_dir: Path | None = None,
             if override_dir is not None:
                 target_dir = override_dir
                 stem = (
-                    f"{prefix}_{core._safe_slug(group.slug)}{suffix}_{timestamp}"
+                    f"{prefix}_{core._safe_slug(group.slug)}_{timestamp}"
                     if multi_group
-                    else f"{prefix}{suffix}_{timestamp}"
+                    else f"{prefix}_{timestamp}"
                 )
             else:
                 target_dir = group.output_dir
-                stem = f"{prefix}_{core._safe_slug(group.slug)}{suffix}_{timestamp}"
+                stem = f"{prefix}_{core._safe_slug(group.slug)}_{timestamp}"
 
             _notify_group(gi, total_units, group.label, "export", overall_done, total_files)
 
