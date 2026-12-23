@@ -99,6 +99,19 @@ def _path_key(path: Path | str) -> str:
     return os.path.normcase(os.path.abspath(str(path)))
 
 
+def _entry_parts(name: str) -> list[str]:
+    """把压缩包内路径拆成各级名称（统一 / 分隔，去掉空段与 .）。"""
+    return [part for part in name.replace("\\", "/").split("/")
+            if part not in ("", ".")]
+
+
+def _record_entry_dirs(dirs: set[str], parts: list[str], is_dir: bool) -> None:
+    """把条目的所有祖先目录（含自身目录）加入目录索引。"""
+    count = len(parts) if is_dir else len(parts) - 1
+    for index in range(1, count + 1):
+        dirs.add("/".join(parts[:index]))
+
+
 @dataclass
 class SnpSourceFile:
     """一个待分析的 SNP 文件，以及它来自哪个包/文件夹的哪条路径。"""
@@ -115,6 +128,8 @@ class SnpSourceFile:
     output_dir: Path | None = None
     # 识别 Wafer ID 时使用的路径（通常比 relative_path 多带一级父目录名）
     wafer_hint: str = ""
+    # 指定批号/片号重刷时，直接以用户输入的片号作为 Wafer ID，不再从路径猜测
+    wafer_override: str = ""
 
     @property
     def display_path(self) -> str:
@@ -124,6 +139,21 @@ class SnpSourceFile:
     def wafer_path(self) -> str:
         """用于识别片号的路径：优先带父目录信息的 wafer_hint。"""
         return self.wafer_hint or self.relative_path
+
+
+@dataclass
+class ArchiveScan:
+    """一个压缩包的目录索引，用于「指定批号/片号」在包内按文件夹名搜索。
+
+    即使压缩包里没有 SNP 文件也会保留目录索引，这样能区分
+    「没找到批号/片号文件夹」与「找到文件夹但里面没有 SNP 文件」。
+    """
+
+    key: str
+    archive: Path
+    label: str
+    output_dir: Path
+    dirs: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -157,6 +187,8 @@ class SourceSet:
         self._handles: list[object] = []
         self._seen: set[str] = set()
         self._group_map: dict[str, SnpGroup] = {}
+        # 压缩包 key → 目录索引（含没有 SNP 文件的压缩包），供指定批号/片号搜索。
+        self.archive_scans: dict[str, ArchiveScan] = {}
 
         for raw in paths:
             text = str(raw).strip().strip("\"'")
@@ -397,6 +429,10 @@ class SourceSet:
         group = self._get_group(
             key, label, parent, "archive", slug=archive.stem or archive.name,
         )
+        if key not in self.archive_scans:
+            self.archive_scans[key] = ArchiveScan(
+                key=key, archive=archive, label=label, output_dir=parent,
+            )
         return group, key, label
 
     def _load_archive(self, archive: Path, group_label: str | None = None) -> None:
@@ -423,15 +459,24 @@ class SourceSet:
 
         self._handles.append(handle)
 
+        scan = self.archive_scans.get(key)
         try:
-            infos = [i for i in handle.infolist() if not i.is_dir()]
+            infos = handle.infolist()
         except Exception as exc:
             self.errors.append(f"读取 zip 目录失败 {archive.name}：{exc}")
             return
 
         for info in infos:
             decoded = _decode_zip_name(info.filename)
-            filename = Path(decoded).name
+            is_dir = info.is_dir() or decoded.endswith(("/", "\\"))
+            parts = _entry_parts(decoded)
+            if not parts:
+                continue
+            if scan is not None:
+                _record_entry_dirs(scan.dirs, parts, is_dir)
+            if is_dir:
+                continue
+            filename = parts[-1]
             if not is_snp_file(Path(filename)):
                 continue
 
@@ -458,14 +503,25 @@ class SourceSet:
 
         self._handles.append(handle)
 
+        scan = self.archive_scans.get(key)
         try:
-            members = [m for m in handle.getmembers() if m.isfile()]
+            members = handle.getmembers()
         except Exception as exc:
             self.errors.append(f"读取 tar 目录失败 {archive.name}：{exc}")
             return
 
         for member in members:
-            filename = Path(member.name).name
+            is_dir = member.isdir()
+            if not is_dir and not member.isfile():
+                continue
+            parts = _entry_parts(member.name)
+            if not parts:
+                continue
+            if scan is not None:
+                _record_entry_dirs(scan.dirs, parts, is_dir)
+            if is_dir:
+                continue
+            filename = parts[-1]
             if not is_snp_file(Path(filename)):
                 continue
 
@@ -525,7 +581,17 @@ class SourceSet:
 
         origin = archive.suffix.lower().lstrip(".")
         root = Path(temp_dir)
-        entries = sorted(p for p in root.rglob("*") if p.is_file() and is_snp_file(p))
+        scan = self.archive_scans.get(key)
+        entries: list[Path] = []
+        for dirpath, _dirnames, filenames in os.walk(root):
+            current = Path(dirpath)
+            if current != root and scan is not None:
+                scan.dirs.add(current.relative_to(root).as_posix())
+            for filename in filenames:
+                candidate = current / filename
+                if is_snp_file(candidate):
+                    entries.append(candidate)
+        entries.sort(key=lambda p: p.relative_to(root).as_posix().casefold())
 
         for entry in entries:
             relative = str(entry.relative_to(root)).replace("\\", "/")

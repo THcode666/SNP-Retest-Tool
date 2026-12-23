@@ -2,12 +2,14 @@
 """
 SNP 重测数据统计工具 —— 增强版核心层。
 
-在原 snp_core.py 基础上扩展：
+功能概要：
 1. .s2p ~ .s8p 全端口支持，按 N×N 完整矩阵解析；
-2. Wafer ID 自动识别（从路径/文件名），支持按片号筛选重刷；
-3. Point Probe 三种取值模式：精确 / 最近邻 / 插值，并标记每个值来源；
+2. Wafer ID 自动识别（从路径/文件名），用于输出表分片统计；
+3. 频段极值 / 指定频点均只做精确匹配（容差 1 Hz）；
 4. Spec 变更良率对比：按频段极值分别用原/新 Spec 判定，统计良率差与翻转数；
-5. 保留多 S 参数独立统计、min/max 极值、严格离散频点等原有能力。
+5. 指定批号/片号重刷：在压缩包内按文件夹名匹配批号与片号，每个命中组合
+   独立输出「批号_片号.xlsx」，未命中的批号/片号单独记录；
+6. 保留多 S 参数独立统计、min/max 极值、严格离散频点等原有能力。
 
 自研 Touchstone 解析，不依赖 scikit-rf，不修改原始 SNP 文件。
 """
@@ -15,14 +17,14 @@ SNP 重测数据统计工具 —— 增强版核心层。
 from __future__ import annotations
 
 from bisect import bisect_left
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 import logging
 import math
 import os
 import re
-from typing import Callable
+from typing import Callable, Sequence
 
 import pandas as pd
 
@@ -783,7 +785,10 @@ def get_extreme_point(points: list[ProbePoint],
 # ============================================================================
 
 def _wafer_id_of(entry: snp_vfs.SnpSourceFile) -> str:
-    """识别文件片号：优先使用带父目录层级的 wafer_path（兼容单独选中的文件）。"""
+    """识别文件片号：指定重刷用输入片号，否则优先用带父目录层级的路径。"""
+    override = getattr(entry, "wafer_override", "")
+    if override:
+        return override
     path = getattr(entry, "wafer_path", "") or entry.relative_path
     return detect_wafer_id(path)
 
@@ -1316,11 +1321,308 @@ def _aggregate_spec_reports(spec_plan: dict, group_reports: list[dict]) -> dict:
     }
 
 
+# ============================================================================
+# 指定批号 / 片号重刷（压缩包内按文件夹名精确匹配）
+# ============================================================================
+
+_SELECTIVE_LABELED_LOT_FIRST = re.compile(
+    r"批\s*号\s*[:：]\s*(?P<lot>[^\s,，;；、和\"“”'‘’]+)"
+    r"\s*[,，;；、和]?\s*"
+    r"片\s*号\s*[:：]\s*(?P<wafer>[^\s,，;；、和\"“”'‘’]+)"
+)
+_SELECTIVE_LABELED_WAFER_FIRST = re.compile(
+    r"片\s*号\s*[:：]\s*(?P<wafer>[^\s,，;；、和\"“”'‘’]+)"
+    r"\s*[,，;；、和]?\s*"
+    r"批\s*号\s*[:：]\s*(?P<lot>[^\s,，;；、和\"“”'‘’]+)"
+)
+_SELECTIVE_INVALID_FOLDER_CHARS = set('\\/:*?"<>|')
+
+
+def parse_selective_pairs(text: str) -> list[tuple[str, str]]:
+    """
+    解析「指定批号/片号」输入，返回去重后的 (批号, 片号) 列表。
+
+    支持每行一组或用 ; / ； 分隔，组内支持：
+      A00123 3          （空格/制表符/逗号分隔）
+      批号：A00123 片号：3
+      片号：3 批号：A00123
+      "批号：A00123 片号：3"和"批号：A00123 片号：5"（一行多组也可）
+    大小写不敏感去重。存在无法解析的行时抛 ValueError 列出原因。
+    """
+    normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    chunks: list[str] = []
+    for line in normalized.split("\n"):
+        chunks.extend(re.split(r"[;；]", line))
+
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    errors: list[str] = []
+
+    def _add_pair(lot: str, wafer: str, raw: str) -> None:
+        lot = lot.strip().strip('"“”\'‘’')
+        wafer = wafer.strip().strip('"“”\'‘’')
+        if not lot or not wafer:
+            errors.append(f"缺少批号或片号：{raw}")
+            return
+        bad = sorted(set(lot + wafer) & _SELECTIVE_INVALID_FOLDER_CHARS)
+        if bad:
+            errors.append(
+                f"批号/片号不能包含文件夹非法字符 {' '.join(bad)}：{raw}"
+            )
+            return
+        key = (lot.casefold(), wafer.casefold())
+        if key in seen:
+            return
+        seen.add(key)
+        pairs.append((lot, wafer))
+
+    for raw_chunk in chunks:
+        chunk = raw_chunk.strip().strip('"“”\'‘’')
+        if not chunk:
+            continue
+
+        if "批号" in chunk or "片号" in chunk:
+            labeled = [
+                (m.group("lot"), m.group("wafer"))
+                for m in _SELECTIVE_LABELED_LOT_FIRST.finditer(chunk)
+            ]
+            if not labeled:
+                labeled = [
+                    (m.group("lot"), m.group("wafer"))
+                    for m in _SELECTIVE_LABELED_WAFER_FIRST.finditer(chunk)
+                ]
+            if not labeled:
+                errors.append(
+                    f"无法识别（应写成「批号：A00123 片号：3」）：{chunk}"
+                )
+                continue
+            # 一行内可能用「和」连接了多组带标签的数据
+            leftover = _SELECTIVE_LABELED_LOT_FIRST.sub("", chunk)
+            leftover = _SELECTIVE_LABELED_WAFER_FIRST.sub("", leftover)
+            leftover = re.sub(r"[\s,，;；、和\"“”'‘’]+", "", leftover)
+            if leftover:
+                errors.append(
+                    f"存在无法识别的内容（{leftover}）：{chunk}"
+                )
+                continue
+            for lot, wafer in labeled:
+                _add_pair(lot, wafer, chunk)
+            continue
+
+        tokens = [
+            token.strip().strip('"“”\'‘’')
+            for token in re.split(r"[\s,，、]+", chunk)
+            if token.strip()
+        ]
+        if len(tokens) < 2 or len(tokens) % 2:
+            errors.append(
+                f"应为「批号 片号」成对输入（如 A00123 3）：{chunk}"
+            )
+            continue
+        # 允许一行写多组（如 A00123 3, A00234 6、A00123 3 A00234 6）
+        for index in range(0, len(tokens), 2):
+            _add_pair(tokens[index], tokens[index + 1], chunk)
+
+    if errors:
+        raise ValueError(
+            "指定批号/片号格式有误：\n" + "\n".join(f"· {item}" for item in errors)
+        )
+    return pairs
+
+
+def _selective_last_segment(path: str) -> str:
+    return path.rsplit("/", 1)[-1]
+
+
+def _match_selective_pair(
+    scans: list[snp_vfs.ArchiveScan],
+    files_by_archive: dict[str, list[snp_vfs.SnpSourceFile]],
+    lot: str,
+    wafer: str,
+) -> tuple[list[tuple[snp_vfs.ArchiveScan, snp_vfs.SnpSourceFile]],
+           bool, bool, list[str]]:
+    """在一个或多个压缩包的目录索引里匹配「批号文件夹 → 其下片号文件夹」。"""
+    lot_cf = lot.casefold()
+    wafer_cf = wafer.casefold()
+    matched: list[tuple[snp_vfs.ArchiveScan, snp_vfs.SnpSourceFile]] = []
+    lot_found = False
+    wafer_found = False
+    wafer_paths: list[str] = []
+
+    for scan in scans:
+        dirs = sorted(scan.dirs)
+        lot_dirs = [
+            d for d in dirs
+            if _selective_last_segment(d).casefold() == lot_cf
+        ]
+        if not lot_dirs:
+            continue
+        lot_found = True
+        lot_prefixes = [d.casefold() + "/" for d in lot_dirs]
+        wafer_dirs: list[str] = []
+        for d in dirs:
+            if _selective_last_segment(d).casefold() != wafer_cf:
+                continue
+            dc = d.casefold()
+            if any(dc.startswith(prefix) for prefix in lot_prefixes):
+                wafer_dirs.append(d)
+        if not wafer_dirs:
+            continue
+        wafer_found = True
+        wafer_paths.extend(wafer_dirs)
+        wafer_prefixes = [d.casefold() + "/" for d in wafer_dirs]
+        for entry in files_by_archive.get(scan.key, []):
+            relative = entry.relative_path.replace("\\", "/").lstrip("/").casefold()
+            if any(relative.startswith(prefix) for prefix in wafer_prefixes):
+                matched.append((scan, entry))
+    return matched, lot_found, wafer_found, wafer_paths
+
+
+def _build_selective_work_units(
+    source_set: snp_vfs.SourceSet,
+    pairs: Sequence[tuple[str, str]],
+) -> tuple[list[tuple[snp_vfs.SnpGroup, list[snp_vfs.SnpSourceFile], str]],
+           dict]:
+    """
+    按输入顺序为每个 (批号, 片号) 构造独立工作单元：
+      · 在压缩包目录索引中查找批号文件夹，再在其子孙目录查找片号文件夹；
+      · 命中则该片号文件夹下所有 SNP 文件归入这一个组合（跨多个压缩包会合并）；
+      · 未命中时记录原因（批号不存在 / 片号不存在 / 文件夹内无 SNP）。
+    """
+    files_by_archive: dict[str, list[snp_vfs.SnpSourceFile]] = {}
+    for group in source_set.groups:
+        if group.kind == "archive":
+            files_by_archive.setdefault(group.key, []).extend(group.files)
+    scans = list(source_set.archive_scans.values())
+
+    selective: dict = {"requested": [], "found": [], "missing": []}
+    units: list[tuple[snp_vfs.SnpGroup, list[snp_vfs.SnpSourceFile], str]] = []
+
+    for lot, wafer in pairs:
+        selective["requested"].append({"lot": lot, "wafer": wafer})
+        matched, lot_found, wafer_found, wafer_paths = _match_selective_pair(
+            scans, files_by_archive, lot, wafer
+        )
+        if not matched:
+            if not scans:
+                reason = "没有可搜索的压缩包（指定批号/片号重刷仅支持压缩包数据源）"
+            elif not lot_found:
+                reason = f"未找到批号文件夹「{lot}」"
+            elif not wafer_found:
+                reason = (
+                    f"找到批号文件夹「{lot}」，但其中未找到片号文件夹「{wafer}」"
+                )
+            else:
+                sample = wafer_paths[0] if wafer_paths else wafer
+                reason = f"找到文件夹「{sample}」，但其中没有 SNP 文件"
+            selective["missing"].append({"lot": lot, "wafer": wafer, "reason": reason})
+            continue
+
+        # 同一文件只保留一次；多个压缩包都含同一批号/片号时合并为该组合的一组。
+        unique: list[tuple[snp_vfs.ArchiveScan, snp_vfs.SnpSourceFile]] = []
+        seen_uid: set[str] = set()
+        for scan, entry in matched:
+            if entry.uid in seen_uid:
+                continue
+            seen_uid.add(entry.uid)
+            unique.append((scan, entry))
+
+        output_dir = unique[0][0].output_dir
+        label = f"批号 {lot} / 片号 {wafer}"
+        stem = f"{_safe_slug(lot)}_{_safe_slug(wafer)}"
+        group_key = f"selective:{lot.casefold()}|{wafer.casefold()}"
+        entries = [
+            replace(
+                entry,
+                group_key=group_key,
+                group_label=label,
+                output_dir=output_dir,
+                wafer_override=wafer,
+            )
+            for _scan, entry in unique
+        ]
+        group = snp_vfs.SnpGroup(
+            key=group_key, label=label, output_dir=output_dir,
+            kind="selective", slug=stem, files=entries,
+        )
+        units.append((group, entries, stem))
+
+        archive_paths: list[str] = []
+        for scan, _entry in unique:
+            archive = str(scan.archive)
+            if archive not in archive_paths:
+                archive_paths.append(archive)
+        selective["found"].append({
+            "lot": lot,
+            "wafer": wafer,
+            "group": label,
+            "group_key": group_key,
+            "file_count": len(entries),
+            "archives": archive_paths,
+            "status": "pending",
+        })
+
+    return units, selective
+
+
+def _write_missing_report(path: Path, missing: list[dict]) -> None:
+    """把未找到的批号/片号及原因写成 Excel，便于留档核对。"""
+    rows = [
+        {"批号": item["lot"], "片号": item["wafer"], "未找到原因": item["reason"]}
+        for item in missing
+    ]
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        pd.DataFrame(rows, columns=["批号", "片号", "未找到原因"]).to_excel(
+            writer, sheet_name="未找到", index=False
+        )
+
+
+def _selective_missing_base(
+    source_set: snp_vfs.SourceSet,
+    paths: Sequence[str],
+    override_dir: Path | None,
+) -> Path:
+    """未找到记录表的输出位置：优先指定输出目录，否则首个压缩包所在目录。"""
+    if override_dir is not None:
+        return override_dir
+    scans = list(source_set.archive_scans.values())
+    if scans:
+        return scans[0].output_dir
+    for raw in paths:
+        text = str(raw).strip().strip("\"'")
+        if not text:
+            continue
+        candidate = Path(os.path.abspath(str(Path(text).expanduser())))
+        if candidate.exists():
+            return candidate if candidate.is_dir() else candidate.parent
+    return Path.cwd()
+
+
+def _maybe_write_missing_report(
+    selective_report: dict,
+    target_dir: Path,
+    timestamp: str,
+) -> None:
+    missing = selective_report.get("missing") or []
+    if not missing:
+        return
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        path = _unique_output_path(
+            target_dir, f"指定重刷_未找到_{timestamp}", set()
+        )
+        _write_missing_report(path, missing)
+        selective_report["missing_output_path"] = str(path)
+    except Exception as exc:
+        selective_report["missing_output_error"] = f"写入未找到记录失败：{exc}"
+
+
 def run_analysis(paths: list[str], output_dir: Path | None = None,
                  output_prefix: str = "SNP重测结果",
                  recursive: bool = True,
                  progress: Callable[[int, int, str], None] | None = None,
-                 group_progress: Callable[[int, int, str, str, int, int], None] | None = None
+                 group_progress: Callable[[int, int, str, str, int, int], None] | None = None,
+                 selective_pairs: Sequence[tuple[str, str]] | None = None,
                  ) -> dict:
     """
     完整分析流程：加载数据源 → 按「直接包含 SNP 文件的文件夹」自动分组 →
@@ -1332,7 +1634,30 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
 
     group_progress 回调：(组序号, 组总数, 组名, phase, 已完成文件数, 文件总数)，
     phase 为 start / export / done / failed，用于大目录批量处理时展示进度。
+
+    selective_pairs:
+      None       正常模式（按文件夹 / 压缩包自动分组）
+      非空列表   指定批号/片号重刷：只搜索压缩包内的批号文件夹及其下的片号文件夹，
+                 每个命中组合独立重刷并输出「批号_片号.xlsx」；未命中的记录在
+                 report["selective"]["missing"]，并写出「指定重刷_未找到_*.xlsx」。
     """
+    selective_mode = selective_pairs is not None
+    pairs: list[tuple[str, str]] = []
+    if selective_mode:
+        seen_pairs: set[tuple[str, str]] = set()
+        for raw_lot, raw_wafer in selective_pairs or []:
+            lot = str(raw_lot).strip()
+            wafer = str(raw_wafer).strip()
+            if not lot or not wafer:
+                raise ValueError("指定批号/片号不能为空")
+            key = (lot.casefold(), wafer.casefold())
+            if key in seen_pairs:
+                continue
+            seen_pairs.add(key)
+            pairs.append((lot, wafer))
+        if not pairs:
+            raise ValueError("指定重刷至少需要一组「批号 片号」")
+
     def _notify_group(gi, total_groups, label, phase, done, count):
         if group_progress:
             try:
@@ -1342,33 +1667,60 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
 
     with snp_vfs.SourceSet(paths, recursive=recursive) as source_set:
         source_errors = list(source_set.errors)
-        if not source_set.groups:
-            return {
-                "status": "no_data",
-                "output_path": None,
-                "output_paths": [],
-                "groups": [],
-                "group_count": 0,
-                "succeeded_groups": 0,
-                "failed_groups": 0,
-                "skipped_groups": 0,
-                "errors": source_errors or ["没有找到 SNP 文件"],
-                "total": 0, "success": 0, "failed": 0,
-                "probe_count": 0, "judged": 0, "passed": 0, "yield_pct": None,
-            }
-
-        plan = _build_run_plan()
-        work_units: list[tuple[snp_vfs.SnpGroup, list[snp_vfs.SnpSourceFile]]] = []
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        override_dir = Path(output_dir) if output_dir is not None else None
         skipped_groups = 0
-        for group in source_set.groups:
-            files = group.files
-            if not files:
-                skipped_groups += 1
-                continue
-            work_units.append((group, files))
+        work_units: list[
+            tuple[snp_vfs.SnpGroup, list[snp_vfs.SnpSourceFile], str | None]
+        ] = []
+        selective_report: dict | None = None
+        missing_base: Path | None = None
+
+        if selective_mode:
+            selective_units, selective_report = _build_selective_work_units(
+                source_set, pairs
+            )
+            work_units = [
+                (group, files, stem)
+                for group, files, stem in selective_units
+            ]
+            missing_base = _selective_missing_base(source_set, paths, override_dir)
+        else:
+            if not source_set.groups:
+                return {
+                    "status": "no_data",
+                    "output_path": None,
+                    "output_paths": [],
+                    "groups": [],
+                    "group_count": 0,
+                    "succeeded_groups": 0,
+                    "failed_groups": 0,
+                    "skipped_groups": 0,
+                    "errors": source_errors or ["没有找到 SNP 文件"],
+                    "total": 0, "success": 0, "failed": 0,
+                    "probe_count": 0, "judged": 0, "passed": 0, "yield_pct": None,
+                }
+            for group in source_set.groups:
+                files = group.files
+                if not files:
+                    skipped_groups += 1
+                    continue
+                work_units.append((group, files, None))
 
         if not work_units:
-            return {
+            if selective_mode and selective_report is not None:
+                errors = [
+                    f"批号 {item['lot']} / 片号 {item['wafer']}：{item['reason']}"
+                    for item in selective_report["missing"]
+                ]
+                errors.extend(source_errors)
+                if not errors:
+                    errors.append("没有找到可重刷的批号/片号")
+                if missing_base is not None:
+                    _maybe_write_missing_report(selective_report, missing_base, timestamp)
+            else:
+                errors = source_errors + ["没有找到 SNP 文件"]
+            empty_report = {
                 "status": "no_data",
                 "output_path": None,
                 "output_paths": [],
@@ -1377,24 +1729,26 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
                 "succeeded_groups": 0,
                 "failed_groups": 0,
                 "skipped_groups": skipped_groups,
-                "errors": source_errors + ["没有找到 SNP 文件"],
+                "errors": errors,
                 "total": 0, "success": 0, "failed": 0,
                 "probe_count": 0, "judged": 0, "passed": 0, "yield_pct": None,
             }
+            if selective_report is not None:
+                empty_report["selective"] = selective_report
+            return empty_report
 
-        total_files = sum(len(files) for _, files in work_units)
+        total_files = sum(len(files) for _, files, _ in work_units)
         total_units = len(work_units)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         prefix = str(output_prefix or "SNP重测结果").strip() or "SNP重测结果"
+        plan = _build_run_plan()
         spec_plan = plan["spec_plan"]
-        override_dir = Path(output_dir) if output_dir is not None else None
         multi_group = total_units > 1
 
         group_reports: list[dict] = []
         used_paths: set[str] = set()
         overall_done = 0
 
-        for gi, (group, files) in enumerate(work_units, 1):
+        for gi, (group, files, custom_stem) in enumerate(work_units, 1):
             _notify_group(gi, total_units, group.label, "start", overall_done, total_files)
             offset = overall_done
 
@@ -1412,7 +1766,11 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
                 if spec_plan is not None else None
             )
 
-            if override_dir is not None:
+            if custom_stem is not None:
+                # 指定批号/片号：输出文件名固定为「批号_片号」，不加前缀与时间戳
+                target_dir = override_dir if override_dir is not None else group.output_dir
+                stem = custom_stem
+            elif override_dir is not None:
                 target_dir = override_dir
                 stem = (
                     f"{prefix}_{_safe_slug(group.slug)}_{timestamp}"
@@ -1484,13 +1842,36 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
             # 及时释放本组明细，处理下一个文件夹时内存不会越积越大。
             del results, details, failures, probe_rows, spec_records, spec_failures
 
+        if selective_report is not None:
+            # found 列表与 group_reports 按输入顺序一一对应（失败组也会追加报告）。
+            for info, group_report in zip(selective_report["found"], group_reports):
+                info.update({
+                    "status": group_report["status"],
+                    "output_path": group_report.get("output_path"),
+                    "output_dir": group_report.get("output_dir"),
+                    "total": group_report["total"],
+                    "success": group_report["success"],
+                    "failed": group_report["failed"],
+                    "yield_pct": group_report.get("yield_pct"),
+                })
+                group_report["lot"] = info["lot"]
+                group_report["wafer"] = info["wafer"]
+            if missing_base is not None:
+                _maybe_write_missing_report(selective_report, missing_base, timestamp)
+
     succeeded = [g for g in group_reports if g["status"] == "success"]
     failed_groups = [g for g in group_reports if g["status"] != "success"]
+
     output_paths = [g["output_path"] for g in succeeded]
 
     errors = list(source_errors)
     for item in failed_groups:
         errors.extend(f"{item['group']}：{message}" for message in item.get("errors", []))
+    if selective_report is not None:
+        for item in selective_report["missing"]:
+            errors.append(
+                f"批号 {item['lot']} / 片号 {item['wafer']}：{item['reason']}"
+            )
 
     total = sum(g["total"] for g in group_reports)
     success_count = sum(g["success"] for g in group_reports)
@@ -1527,6 +1908,8 @@ def run_analysis(paths: list[str], output_dir: Path | None = None,
 
     if spec_plan is not None:
         report["spec_compare"] = _aggregate_spec_reports(spec_plan, succeeded)
+    if selective_report is not None:
+        report["selective"] = selective_report
     return report
 
 

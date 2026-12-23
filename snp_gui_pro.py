@@ -14,7 +14,9 @@ SNP 重测数据统计工具 —— 增强版图形界面。
    结果 Excel 默认写入各自的 SNP 文件夹；也可在界面指定统一输出路径；
 9. 独立「dBINT / 群时延」模块：dBINT 滑窗均值极值与滤波器群时延重刷，
    与正常 SNP 重刷分开配置、分开运行、分开输出 Excel；
-10. 分析选项与分析配置合并为一个区域，配置自动保存，下次启动自动加载。
+10. 分析选项与分析配置合并为一个区域，配置自动保存，下次启动自动加载；
+11. 指定批号/片号重刷：在压缩包内按文件夹名匹配批号与片号，每个命中组合
+    单独输出「批号_片号.xlsx」，未找到的批号/片号记录在日志与未找到记录表。
 
 所有控件事件只在主线程执行，处理任务放后台线程，经队列回传日志。
 """
@@ -45,7 +47,7 @@ import snp_ext_pro as ext_core
 import snp_vfs
 
 APP_NAME = "SNP 重测数据统计工具"
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 # 任务栏图标归属标识，随意改名会导致系统把窗口当成另一个程序
 APP_USER_MODEL_ID = "THcode.SNPRetestTool.2"
 
@@ -503,6 +505,7 @@ class SnpGuiProApp:
         self.point_output_var = tk.StringVar(value="separate")
         self.output_path_var = tk.StringVar()
         self.recursive_var = tk.BooleanVar(value=True)
+        self.selective_enabled_var = tk.BooleanVar(value=False)
         self.output_prefix_var = tk.StringVar(value="SNP重测结果")
         self.zero_db_var = tk.StringVar(value="-300")
         self.status_var = tk.StringVar(value="就绪：请添加数据源并开始处理")
@@ -659,8 +662,8 @@ class SnpGuiProApp:
         ttk.Label(
             header,
             text=(
-                "自动识别含 SNP 文件夹并逐组独立输出（任意层级 / 多 lot 压缩包免解压） ｜ "
-                "频段 / 频点 / Spec 对比 ｜ dBINT / 群时延独立模块 ｜ 配置自动保存"
+                "自动识别含 SNP 文件夹逐组输出 ｜ 指定批号/片号重刷（压缩包） ｜ "
+                "频段 / 频点 / Spec 对比 ｜ dBINT / 群时延 ｜ 配置自动保存"
             ),
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(3, 0))
@@ -714,6 +717,36 @@ class SnpGuiProApp:
         self.source_list.configure(yscrollcommand=scroll.set)
         scroll.grid(row=0, column=1, sticky="ns")
 
+        selective_bar = ttk.Frame(frame)
+        selective_bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        selective_bar.columnconfigure(2, weight=1)
+        self.selective_check = ttk.Checkbutton(
+            selective_bar,
+            text="指定批号/片号重刷（仅压缩包）",
+            variable=self.selective_enabled_var,
+        )
+        self.selective_check.grid(row=0, column=0, sticky="nw", padx=(0, 10), pady=(2, 0))
+        ttk.Label(selective_bar, text="批号 / 片号：").grid(
+            row=0, column=1, sticky="nw", pady=(2, 0)
+        )
+        self.selective_text = tk.Text(
+            selective_bar, height=2, wrap="word", font=(FONT_FAMILY, 9),
+            relief="sunken", borderwidth=1, highlightthickness=0,
+        )
+        self.selective_text.grid(row=0, column=2, sticky="ew")
+        ttk.Label(
+            selective_bar,
+            text=(
+                "每行一组：批号 片号（例 A00123 3，也支持“批号：A00123 片号：3”）；"
+                "命中输出 批号_片号.xlsx，未找到单独记录；仅作用于「开始处理」。"
+            ),
+            style="Hint.TLabel",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(3, 0))
+        self.controls_to_disable.extend([
+            (self.selective_check, "normal"),
+            (self.selective_text, "normal"),
+        ])
+
         ttk.Label(
             frame,
             text=(
@@ -722,7 +755,7 @@ class SnpGuiProApp:
                 "可一次多选多个 lot 的压缩包（zip/tar/tar.gz/tgz/7z/rar）。"
             ),
             style="Hint.TLabel",
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
     def _build_config_section(self, parent):
         """分析选项与分析配置合并为一个区域，减少重复控件，界面更紧凑。"""
@@ -1977,6 +2010,21 @@ class SnpGuiProApp:
             return False
         return True
 
+    def _get_selective_text(self) -> str:
+        try:
+            return self.selective_text.get("1.0", "end-1c")
+        except tk.TclError:
+            return ""
+
+    def _set_selective_text(self, text: str) -> None:
+        widget = self.selective_text
+        previous = str(widget.cget("state"))
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        if text:
+            widget.insert("1.0", text)
+        widget.configure(state=previous if previous in {"normal", "disabled"} else "normal")
+
     @staticmethod
     def _clean_config_rows(raw, template: dict) -> list[dict] | None:
         """把配置里的行整理成完整字段的字符串字典；格式不对返回 None。"""
@@ -2006,6 +2054,8 @@ class SnpGuiProApp:
             "output_prefix": self.output_prefix_var.get(),
             "zero_db": self.zero_db_var.get(),
             "output_path": self.output_path_var.get().strip(),
+            "selective_enabled": bool(self.selective_enabled_var.get()),
+            "selective_pairs_text": self._get_selective_text(),
             "spec_compare": {
                 "enabled": bool(self.spec_compare_enabled_var.get()),
                 "param": self.spec_compare_param_var.get(),
@@ -2053,6 +2103,10 @@ class SnpGuiProApp:
         output_path = str(data.get("output_path") or "").strip()
         self.output_path_var.set(output_path)
         self.output_dir = Path(output_path).expanduser() if output_path else None
+        if "selective_enabled" in data:
+            self.selective_enabled_var.set(bool(data.get("selective_enabled")))
+        if isinstance(data.get("selective_pairs_text"), str):
+            self._set_selective_text(data["selective_pairs_text"])
 
         spec = data.get("spec_compare")
         if isinstance(spec, dict):
@@ -2216,6 +2270,22 @@ class SnpGuiProApp:
             )
             return
 
+        selective_pairs = None
+        if self.selective_enabled_var.get():
+            try:
+                selective_pairs = core.parse_selective_pairs(self._get_selective_text())
+            except ValueError as exc:
+                messagebox.showerror("指定批号/片号有误", str(exc), parent=self.root)
+                return
+            if not selective_pairs:
+                messagebox.showwarning(
+                    "未填写批号/片号",
+                    "已勾选「指定批号/片号重刷」，请在输入框填写批号与片号。\n"
+                    "每行一组：批号 片号（例如 A00123 3）。",
+                    parent=self.root,
+                )
+                return
+
         try:
             settings = self._build_core_settings()
             float(settings["ZERO_MAGNITUDE_DB"])
@@ -2233,13 +2303,31 @@ class SnpGuiProApp:
 
         self._set_running(True)
         self._append_log("─" * 76)
-        self._append_log(
-            f"开始分析：{len(self.source_paths)} 个数据源，"
-            f"模式={core.ANALYSIS_MODES.get(settings['ANALYSIS_MODE'], settings['ANALYSIS_MODE'])}，"
-            f"频点 {len(settings['POINT_LIST'])} 个（精确匹配）"
+        mode_text = core.ANALYSIS_MODES.get(
+            settings["ANALYSIS_MODE"], settings["ANALYSIS_MODE"]
         )
+        if selective_pairs is not None:
+            self._append_log(
+                f"开始指定重刷：{len(selective_pairs)} 组批号/片号，模式={mode_text}，"
+                f"频点 {len(settings['POINT_LIST'])} 个（精确匹配，只搜索压缩包内文件夹）"
+            )
+            preview = "；".join(f"{lot} / {wafer}" for lot, wafer in selective_pairs[:12])
+            if len(selective_pairs) > 12:
+                preview += f" …（共 {len(selective_pairs)} 组）"
+            self._append_log(f"指定批号/片号：{preview}")
+        else:
+            self._append_log(
+                f"开始分析：{len(self.source_paths)} 个数据源，"
+                f"模式={mode_text}，"
+                f"频点 {len(settings['POINT_LIST'])} 个（精确匹配）"
+            )
         if self.output_dir is None:
-            self._append_log("输出位置：各 SNP 所在文件夹（每个文件夹独立生成一份 Excel）")
+            if selective_pairs is not None:
+                self._append_log(
+                    "输出位置：压缩包所在文件夹（每个命中组合输出 批号_片号.xlsx，未找到记录也写在这里）"
+                )
+            else:
+                self._append_log("输出位置：各 SNP 所在文件夹（每个文件夹独立生成一份 Excel）")
         else:
             self._append_log(f"结果目录：{self.output_dir}")
         if settings.get("SPEC_COMPARE_ENABLED"):
@@ -2256,7 +2344,10 @@ class SnpGuiProApp:
             self.spec_compare_result_var.set("正在计算 Spec 变更前后良率…")
         else:
             self.spec_compare_result_var.set("未启用 Spec 变更良率对比。")
-        self.status_var.set("正在扫描数据源并识别 SNP 文件夹…")
+        if selective_pairs is not None:
+            self.status_var.set("正在搜索压缩包内的批号 / 片号文件夹…")
+        else:
+            self.status_var.set("正在扫描数据源并识别 SNP 文件夹…")
 
         # Tk 变量只能在主线程读取：在 worker 里访问 StringVar/BooleanVar 会抛
         # RuntimeError: main thread is not in main loop，整次分析直接失败。
@@ -2292,6 +2383,7 @@ class SnpGuiProApp:
                         recursive=recursive,
                         progress=on_file_progress,
                         group_progress=on_group_progress,
+                        selective_pairs=selective_pairs,
                     )
                 self.event_queue.put(("done", report))
             except Exception as exc:
@@ -2313,6 +2405,15 @@ class SnpGuiProApp:
         if not self.source_paths:
             messagebox.showwarning(
                 "无数据源", "请先添加 SNP 文件、文件夹或压缩包。", parent=self.root
+            )
+            return
+        if self.selective_enabled_var.get():
+            messagebox.showwarning(
+                "指定重刷仅用于「开始处理」",
+                "当前勾选了「指定批号/片号重刷」，该功能只作用于普通 SNP 重刷（开始处理）。\n"
+                "扩展重刷（dBINT / 群时延）会处理全部数据；如果只想重刷指定批号/片号，"
+                "请使用「开始处理」，或取消勾选后再运行扩展重刷。",
+                parent=self.root,
             )
             return
 
@@ -2453,6 +2554,10 @@ class SnpGuiProApp:
     def _processing_done(self, report: dict):
         self._set_running(False)
         status = report.get("status")
+        selective = report.get("selective")
+        if selective is not None:
+            self._selective_processing_done(report, selective)
+            return
         for error in report.get("errors", []):
             self._append_log(f"提示：{error}")
 
@@ -2631,6 +2736,160 @@ class SnpGuiProApp:
                 "处理失败", "\n".join(report.get("errors", ["未知错误"]))[:600],
                 parent=self.root,
             )
+
+    def _selective_processing_done(self, report: dict, selective: dict):
+        """指定批号/片号重刷完成后的日志、状态栏与弹窗。"""
+        groups = report.get("groups") or []
+        succeeded_groups = [g for g in groups if g.get("status") == "success"]
+        output_paths = report.get("output_paths") or [
+            g.get("output_path") for g in succeeded_groups if g.get("output_path")
+        ]
+        found = selective.get("found") or []
+        missing = selective.get("missing") or []
+        requested = selective.get("requested") or []
+        missing_path = selective.get("missing_output_path")
+
+        # 供「打开输出目录」使用
+        if output_paths:
+            if self.output_dir is not None:
+                self.last_output_dir = Path(self.output_dir)
+            else:
+                dirs = [
+                    Path(g["output_dir"]) for g in succeeded_groups
+                    if g.get("output_dir")
+                ]
+                if len(dirs) == 1:
+                    self.last_output_dir = dirs[0]
+                elif dirs:
+                    try:
+                        self.last_output_dir = Path(
+                            os.path.commonpath([str(d) for d in dirs])
+                        )
+                    except ValueError:
+                        self.last_output_dir = dirs[0]
+        else:
+            self.last_output_dir = None
+        self.open_dir_button.configure(
+            state="normal" if self.last_output_dir else "disabled"
+        )
+
+        self._append_log("指定批号/片号重刷结果：")
+        for item in found:
+            if item.get("status") == "success":
+                rate = item.get("yield_pct")
+                rate_text = f"，良率 {rate}%" if rate is not None else ""
+                self._append_log(
+                    f"  ✓ 批号 {item['lot']} / 片号 {item['wafer']}："
+                    f"匹配 {item['file_count']} 个 SNP 文件，成功 {item.get('success', 0)}，"
+                    f"失败 {item.get('failed', 0)}{rate_text} → {item.get('output_path')}"
+                )
+            else:
+                detail = "；".join(
+                    err
+                    for g in groups
+                    if g.get("lot") == item["lot"] and g.get("wafer") == item["wafer"]
+                    for err in g.get("errors") or []
+                )
+                self._append_log(
+                    f"  ✗ 批号 {item['lot']} / 片号 {item['wafer']}："
+                    f"处理失败 {detail}".rstrip()
+                )
+        for item in missing:
+            self._append_log(
+                f"  ✗ 批号 {item['lot']} / 片号 {item['wafer']}：{item['reason']}"
+            )
+        missing_prefixes = [
+            f"批号 {item['lot']} / 片号 {item['wafer']}：" for item in missing
+        ]
+        for error in report.get("errors", []):
+            if not any(str(error).startswith(prefix) for prefix in missing_prefixes):
+                self._append_log(f"提示：{error}")
+        if missing_path:
+            self._append_log(f"未找到记录：{missing_path}")
+        if selective.get("missing_output_error"):
+            self._append_log(f"提示：{selective['missing_output_error']}")
+        if output_paths:
+            self._append_log("Excel 已生成：" + " | ".join(output_paths))
+
+        spec = report.get("spec_compare")
+        spec_text = ""
+        if spec and spec.get("judged"):
+            old_y = spec.get("old_yield_pct")
+            new_y = spec.get("new_yield_pct")
+            delta = spec.get("delta_pp")
+            sign = "+" if delta is not None and delta > 0 else ""
+            self.spec_compare_result_var.set(
+                f"原 Spec {spec['old_spec']:g} dB：{spec['old_passed']}/{spec['judged']} = {old_y}%"
+                f"　→　新 Spec {spec['new_spec']:g} dB：{spec['new_passed']}/{spec['judged']} = {new_y}%"
+                f"　｜　良率变化：{sign}{delta} 百分点"
+            )
+            spec_text = (
+                f"Spec 变更良率（{spec['s_param']} {spec['band']}）："
+                f"原 {old_y}% → 新 {new_y}%（变化 {sign}{delta} 百分点）"
+            )
+        elif self.spec_compare_enabled_var.get():
+            self.spec_compare_result_var.set(
+                "没有可判定的 Spec 对比结果（详见 Failed_Files）。"
+            )
+
+        if not found:
+            self.status_var.set(
+                f"指定重刷完成：{len(requested)} 组批号/片号均未找到"
+            )
+        else:
+            self.status_var.set(
+                f"指定重刷完成：找到 {len(found)}/{len(requested)} 组"
+                f"（未找到 {len(missing)} 组），总数 {report.get('total', 0)}，"
+                f"成功 {report.get('success', 0)}，失败 {report.get('failed', 0)}"
+            )
+
+        # 构造完成弹窗：命中的列出输出文件名，未找到的列出原因；过多时只列前 15 条。
+        lines = [
+            f"指定批号/片号共 {len(requested)} 组：找到 {len(found)} 组，未找到 {len(missing)} 组。"
+        ]
+        if found:
+            lines.append("")
+            for item in found[:15]:
+                if item.get("status") == "success":
+                    out_name = Path(item["output_path"]).name if item.get("output_path") else ""
+                    lines.append(
+                        f"✓ 批号 {item['lot']} / 片号 {item['wafer']}："
+                        f"{item['file_count']} 个文件 → {out_name}"
+                    )
+                else:
+                    lines.append(
+                        f"✗ 批号 {item['lot']} / 片号 {item['wafer']}：Excel 写入失败（详见日志）"
+                    )
+            if len(found) > 15:
+                lines.append(f"… 其余 {len(found) - 15} 组见日志")
+        if missing:
+            lines.append("")
+            lines.append("未找到：")
+            for item in missing[:15]:
+                lines.append(
+                    f"✗ 批号 {item['lot']} / 片号 {item['wafer']}：{item['reason']}"
+                )
+            if len(missing) > 15:
+                lines.append(f"… 其余 {len(missing) - 15} 组见日志")
+        if missing_path:
+            lines.append(f"\n未找到记录：{missing_path}")
+        if spec_text:
+            lines.append(f"\n{spec_text}")
+        if output_paths:
+            lines.append(f"\n输出目录：{self.last_output_dir}")
+        message = "\n".join(lines)
+
+        failed_found = [item for item in found if item.get("status") != "success"]
+        if not found:
+            messagebox.showwarning(
+                "指定重刷：未找到指定批号/片号", message, parent=self.root
+            )
+        elif missing or failed_found:
+            messagebox.showwarning(
+                "指定重刷完成（部分未找到或写入失败）", message, parent=self.root
+            )
+        else:
+            messagebox.showinfo("指定重刷完成", message, parent=self.root)
 
     def _ext_processing_done(self, report: dict):
         """扩展模块（dBINT / 群时延）完成后的汇总、日志与弹窗。"""
@@ -2979,6 +3238,57 @@ def run_selftest(argv: list[str]) -> int:
                 emit(f"  错误提示：{error}")
 
         ok = inspect_outputs("自检", report, base_sheets)
+
+        # 指定批号/片号重刷自检：把示例数据临时打成一个 zip，按批号/片号文件夹搜索
+        selective_ok = False
+        import shutil
+        import tempfile
+        import zipfile
+        tmp_dir = Path(tempfile.mkdtemp(prefix="snp_selftest_"))
+        try:
+            s4p_files = sorted(Path(target).rglob("*.s4p"))
+            if not s4p_files:
+                emit("指定重刷  ：未执行（数据源里没有 .s4p 文件）")
+            else:
+                src_dir = s4p_files[0].parent
+                zip_path = tmp_dir / "LOT_SELFTEST.zip"
+                with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for s4p in sorted(src_dir.glob("*.s4p")):
+                        zf.write(s4p, f"SNP/A00123/3/{s4p.name}")
+                sel_report = core.run_analysis(
+                    paths=[str(zip_path)],
+                    output_dir=app_dir(),
+                    selective_pairs=[("A00123", "3"), ("A00123", "9"), ("ZZZ999", "1")],
+                )
+                sel = sel_report.get("selective") or {}
+                sel_found = sel.get("found", [])
+                sel_missing = sel.get("missing", [])
+                emit(
+                    f"指定重刷  ：请求 3 组，命中 {len(sel_found)} 组（"
+                    + "、".join(
+                        f"{item['lot']}/{item['wafer']} {item.get('file_count')} 个文件"
+                        for item in sel_found
+                    )
+                    + f"），未找到 {len(sel_missing)} 组"
+                )
+                for item in sel_missing:
+                    emit(f"  未找到    ：{item['lot']}/{item['wafer']} → {item['reason']}")
+                selective_ok = inspect_outputs("指定重刷自检", sel_report, base_sheets)
+                hit_ok = (
+                    len(sel_found) == 1
+                    and sel_found[0].get("lot") == "A00123"
+                    and sel_found[0].get("wafer") == "3"
+                    and sel_found[0].get("status") == "success"
+                    and Path(str(sel_found[0].get("output_path", ""))).name == "A00123_3.xlsx"
+                    and len(sel_missing) == 2
+                    and Path(str(sel.get("missing_output_path", ""))).is_file()
+                )
+                if not hit_ok:
+                    emit("指定重刷  ：命中/未找到结果与预期不一致")
+                selective_ok = selective_ok and hit_ok
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        ok = ok and selective_ok
 
         # Spec 变更良率对比自检：按模块默认对比配置（S31 / 3800-4200 / 步进 10 / 原 -32 / 新 -30）
         core.SPEC_COMPARE_ENABLED = True
