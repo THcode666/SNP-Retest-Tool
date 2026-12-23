@@ -158,14 +158,20 @@ class ArchiveScan:
 
 @dataclass
 class SnpGroup:
-    """一个独立分析单元：直接包含 SNP 文件的文件夹，或一个压缩包。"""
+    """一个独立分析单元：直接包含 SNP 文件的文件夹（含压缩包内的子文件夹）。"""
 
     key: str
-    label: str          # 展示用名称，例如 SNP/LOT/WAFER/01
+    label: str          # 展示用名称，例如 SNP/LOT/WAFER/01 或 包.zip/SNP/LOT/WAFER/01
     output_dir: Path    # 默认输出目录（该文件夹本身；压缩包则为其所在目录）
     kind: str           # folder / archive
-    slug: str = ""      # 输出文件名中使用的短标识（文件夹名 / 压缩包主名）
+    slug: str = ""      # 输出文件名中使用的短标识（文件夹名 / 压缩包内子文件夹名）
     files: list[SnpSourceFile] = field(default_factory=list)
+    # 仅压缩包内的组使用：所属压缩包在 SourceSet.archive_scans 中的 key，
+    # 以及组在压缩包内的目录（根目录文件为空串）。指定批号/片号重刷靠它把
+    # 同一压缩包拆出来的多个子文件夹组重新归到该压缩包的目录索引下。
+    archive_key: str = ""
+    archive_dir: str = ""
+    archive_name: str = ""
 
     def __post_init__(self) -> None:
         if not self.slug:
@@ -225,12 +231,15 @@ class SourceSet:
     # 分组管理
     # ------------------------------------------------------------------
     def _get_group(self, key: str, label: str, output_dir: Path,
-                   kind: str, slug: str = "") -> SnpGroup:
+                   kind: str, slug: str = "", archive_key: str = "",
+                   archive_dir: str = "", archive_name: str = "") -> SnpGroup:
         group = self._group_map.get(key)
         if group is None:
             group = SnpGroup(
                 key=key, label=label, output_dir=output_dir,
                 kind=kind, slug=slug,
+                archive_key=archive_key, archive_dir=archive_dir,
+                archive_name=archive_name,
             )
             self._group_map[key] = group
         return group
@@ -265,8 +274,47 @@ class SourceSet:
         for group in groups:
             group.files.sort(key=lambda f: f.relative_path.casefold())
             # 组内只保留文件引用，避免和 self.files 重复占内存。
+        self._dedupe_archive_slugs(groups)
         self.groups = groups
         self.files = [entry for group in groups for entry in group.files]
+
+    @staticmethod
+    def _dedupe_archive_slugs(groups: list[SnpGroup]) -> None:
+        """
+        同一输出目录下不同压缩包/不同 lot 拆出的子文件夹可能重名（如都有 .../WAFER/3）。
+        对重名组按「最近父级段」逐级向前补全 slug（3 → WAFER_3 → A00123_WAFER_3，
+        仍相同再带压缩包名），让输出文件名自带区分信息，而不是只靠 _2 后缀。
+        不重名时保持子文件夹原名不变。
+        """
+        buckets: dict[tuple[str, str], list[SnpGroup]] = {}
+        for group in groups:
+            if group.kind != "archive":
+                continue
+            key = (str(group.output_dir).casefold(), group.slug.casefold())
+            buckets.setdefault(key, []).append(group)
+
+        for items in buckets.values():
+            if len(items) < 2:
+                continue
+            chains: list[list[str]] = []
+            for group in items:
+                segments = [s for s in group.archive_dir.split("/") if s]
+                chain = (
+                    ([group.archive_name] if group.archive_name else []) + segments
+                )
+                chains.append(chain or [group.slug])
+            max_depth = max(len(chain) for chain in chains)
+            names: list[str] = []
+            for depth in range(1, max_depth + 1):
+                names = [
+                    "_".join(chain[-min(depth, len(chain)):]) for chain in chains
+                ]
+                if len({name.casefold() for name in names}) == len(names):
+                    break
+            else:
+                names = ["_".join(chain) for chain in chains]
+            for group, name in zip(items, names):
+                group.slug = name
 
     def __enter__(self) -> "SourceSet":
         return self
@@ -416,9 +464,10 @@ class SourceSet:
         ))
 
     # ------------------------------------------------------------------
-    # zip / tar 系：标准库内存读取；整个压缩包作为一个独立组
+    # zip / tar 系：标准库内存读取；压缩包内按「直接包含 SNP 的文件夹」分组
     # ------------------------------------------------------------------
     def _archive_group(self, archive: Path, group_label: str | None = None) -> tuple[SnpGroup, str, str]:
+        """登记压缩包级信息（目录索引 + 根目录直属文件的组），返回 (组, 包 key, 包标签)。"""
         archive = Path(os.path.abspath(str(archive)))
         parent = archive.parent
         # 直接添加多个 lot 下的同名压缩包时，把父目录带上便于在扫描结果/日志中区分。
@@ -428,12 +477,37 @@ class SourceSet:
         key = "archive:" + _path_key(archive)
         group = self._get_group(
             key, label, parent, "archive", slug=archive.stem or archive.name,
+            archive_key=key, archive_name=archive.stem or archive.name,
         )
         if key not in self.archive_scans:
             self.archive_scans[key] = ArchiveScan(
                 key=key, archive=archive, label=label, output_dir=parent,
             )
         return group, key, label
+
+    def _archive_file_group(
+        self, archive: Path, archive_key: str, archive_label: str,
+        parent_dir: str,
+    ) -> tuple[str, str, str]:
+        """
+        取压缩包内某个 SNP 文件所属的组（按「直接包含该文件的文件夹」划分）。
+
+        与普通文件夹规则一致：同一文件夹下的 SNP 归为一组，输出文件名取该文件夹名
+        （压缩包内根目录直属文件则沿用压缩包主名）。父目录为空表示文件就在包根目录，
+        直接沿用 _archive_group 建好的压缩包组。
+        返回 (组 key, 组标签, 输出目录)。
+        """
+        if not parent_dir:
+            return archive_key, archive_label, archive.parent
+        group_key = f"{archive_key}|dir:{parent_dir.casefold()}"
+        group_label = f"{archive_label}/{parent_dir}"
+        folder_name = parent_dir.rsplit("/", 1)[-1] or archive.stem or archive.name
+        self._get_group(
+            group_key, group_label, archive.parent, "archive",
+            slug=folder_name, archive_key=archive_key, archive_dir=parent_dir,
+            archive_name=archive.stem or archive.name,
+        )
+        return group_key, group_label, archive.parent
 
     def _load_archive(self, archive: Path, group_label: str | None = None) -> None:
         archive = Path(os.path.abspath(str(archive)))
@@ -480,7 +554,12 @@ class SourceSet:
             if not is_snp_file(Path(filename)):
                 continue
 
-            relative = decoded.replace("\\", "/")
+            # 统一用规范化后的各级名称拼路径（去掉 ./ 与重复斜杠）
+            relative = "/".join(parts)
+            parent_dir = "/".join(parts[:-1])
+            file_group_key, file_group_label, file_output_dir = (
+                self._archive_file_group(archive, key, label, parent_dir)
+            )
             self._add(SnpSourceFile(
                 source_label=archive.name,
                 relative_path=relative,
@@ -488,9 +567,9 @@ class SourceSet:
                 read_text=lambda z=handle, i=info: _decode_snp_bytes(z.read(i)),
                 origin="zip",
                 uid=f"{key}|{relative.casefold()}",
-                group_key=key,
-                group_label=label,
-                output_dir=archive.parent,
+                group_key=file_group_key,
+                group_label=file_group_label,
+                output_dir=file_output_dir,
             ))
 
     def _load_tar(self, archive: Path, group_label: str | None = None) -> None:
@@ -525,7 +604,11 @@ class SourceSet:
             if not is_snp_file(Path(filename)):
                 continue
 
-            relative = member.name.replace("\\", "/")
+            relative = "/".join(parts)
+            parent_dir = "/".join(parts[:-1])
+            file_group_key, file_group_label, file_output_dir = (
+                self._archive_file_group(archive, key, label, parent_dir)
+            )
             self._add(SnpSourceFile(
                 source_label=archive.name,
                 relative_path=relative,
@@ -535,9 +618,9 @@ class SourceSet:
                 ),
                 origin="tar",
                 uid=f"{key}|{relative.casefold()}",
-                group_key=key,
-                group_label=label,
-                output_dir=archive.parent,
+                group_key=file_group_key,
+                group_label=file_group_label,
+                output_dir=file_output_dir,
             ))
 
     # ------------------------------------------------------------------
@@ -594,7 +677,11 @@ class SourceSet:
         entries.sort(key=lambda p: p.relative_to(root).as_posix().casefold())
 
         for entry in entries:
-            relative = str(entry.relative_to(root)).replace("\\", "/")
+            relative = entry.relative_to(root).as_posix()
+            parent_dir = relative.rsplit("/", 1)[0] if "/" in relative else ""
+            file_group_key, file_group_label, file_output_dir = (
+                self._archive_file_group(archive, key, label, parent_dir)
+            )
             self._add(SnpSourceFile(
                 source_label=archive.name,
                 relative_path=relative,
@@ -602,9 +689,9 @@ class SourceSet:
                 read_text=lambda p=entry: _read_text_file(p),
                 origin=origin,
                 uid=f"{key}|{relative.casefold()}",
-                group_key=key,
-                group_label=label,
-                output_dir=archive.parent,
+                group_key=file_group_key,
+                group_label=file_group_label,
+                output_dir=file_output_dir,
             ))
 
 

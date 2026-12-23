@@ -742,22 +742,28 @@ def scenario_archives_multi_lot() -> None:
         "ZERO_MAGNITUDE_DB": "-300",
     })
     paths = [str(zip_a), str(tar_b), str(pack_7z)] if ok_7z_create else [str(zip_a), str(tar_b)]
+    # zip 内含 01/02 两个直接含 SNP 的子文件夹，tar 含 03，7z 含 04：按子文件夹分别成组
+    expected_groups = 2 + 1 + (1 if ok_7z_create else 0)
     report = core.run_analysis(paths, output_prefix="压缩包重刷")
     groups = report["groups"]
-    check("直接多选 3 个不同 lot 的压缩包：正常重刷各成一组并全部成功",
-          report["status"] == "success" and report["group_count"] == len(paths)
-          and report["succeeded_groups"] == len(paths)
+    check("直接多选 3 个不同 lot 的压缩包：按包内子文件夹拆组并全部成功",
+          report["status"] == "success" and report["group_count"] == expected_groups
+          and report["succeeded_groups"] == expected_groups
           and report["total"] == 6 and report["success"] == 6,
           f"groups={report['group_count']} total={report['total']} success={report['success']}")
     archive_kinds = {g["kind"] for g in groups}
-    check("压缩包组类型均为 archive", archive_kinds == {"archive"}, str(archive_kinds))
+    check("压缩包拆出的组类型均为 archive", archive_kinds == {"archive"}, str(archive_kinds))
     labels = [g["group"] for g in groups]
-    check("不同 lot 的同结构压缩包在分组标签带父目录可区分",
-          all("lot_" in label for label in labels) and len(set(labels)) == len(paths),
+    check("压缩包内子文件夹的组标签带 lot 父目录与包内路径可区分",
+          all("lot_" in label for label in labels)
+          and len(set(labels)) == expected_groups
+          and any("/SNP/LOT_A/WAFER61/01" in label for label in labels)
+          and any("/SNP/LOT_A/WAFER61/02" in label for label in labels),
           str(labels))
     outputs = [Path(p) for p in report["output_paths"]]
     check("压缩包输出写在各压缩包所在 lot 目录（不写到外层根/临时目录）",
-          all(out.parent in {zip_a.parent, tar_b.parent, pack_7z.parent} for out in outputs)
+          len(outputs) == expected_groups
+          and all(out.parent in {zip_a.parent, tar_b.parent, pack_7z.parent} for out in outputs)
           and all(out.is_file() for out in outputs),
           str([str(o.parent.name) for o in outputs]))
     check("压缩包直读无旁路解压产物（目录中仅原压缩包+Excel，无新增文件夹）",
@@ -775,13 +781,28 @@ def scenario_archives_multi_lot() -> None:
           all(sha256(p) == digest for p, digest in before_hash.items())
           and zipfile.is_zipfile(zip_a) and tarfile.is_tarfile(tar_b),
           "")
-    # zip 内容：3 个文件来自包内两个不同层级目录，合并输出为 1 组 3 行（压缩包整体成组）
-    zip_out = next(o for o in outputs if o.parent == zip_a.parent)
-    summary = read_sheet(zip_out, "Summary")
-    check("zip 包内多级目录内容全部读取（3 个文件完整解析）",
-          len(summary) == 3 and (summary["解析状态"] == "成功").all()
-          and set(summary["wafer_id"]) == {"WAFER61"},
-          f"rows={len(summary)}")
+    # zip 内容：包内两个直接含 SNP 的子文件夹 01(2 个文件) / 02(1 个文件) 分别成组输出
+    zip_out_list = [o for o in outputs if o.parent == zip_a.parent]
+    zip_by_slug: dict[str, Path] = {}
+    for out in zip_out_list:
+        if "_01_" in out.name:
+            zip_by_slug["01"] = out
+        elif "_02_" in out.name:
+            zip_by_slug["02"] = out
+    check("zip 包内 01 / 02 两个子文件夹分别独立输出（文件名取子文件夹名）",
+          len(zip_out_list) == 2 and set(zip_by_slug) == {"01", "02"}
+          and "LOT_A_pack" not in zip_out_list[0].name,
+          str([o.name for o in zip_out_list]))
+    if set(zip_by_slug) == {"01", "02"}:
+        s01 = read_sheet(zip_by_slug["01"], "Summary")
+        s02 = read_sheet(zip_by_slug["02"], "Summary")
+        check("zip 子文件夹 01 含 2 个文件、02 含 1 个文件且互不混入",
+              len(s01) == 2 and len(s02) == 1
+              and (s01["解析状态"] == "成功").all()
+              and (s02["解析状态"] == "成功").all()
+              and set(s01["wafer_id"]) == {"WAFER61"}
+              and set(s02["wafer_id"]) == {"WAFER61"},
+              f"01={len(s01)} 02={len(s02)}")
     zipped_names = set(zipfile.ZipFile(zip_a).namelist())
     check("zip 内嵌套路径（SNP/LOT_A/WAFER61/01 与 02）确实存在",
           any("WAFER61/01/" in n for n in zipped_names)
@@ -789,26 +810,27 @@ def scenario_archives_multi_lot() -> None:
           f"entries={len(zipped_names)}")
     tar_out = next(o for o in outputs if o.parent == tar_b.parent)
     tar_summary = read_sheet(tar_out, "Summary")
-    check("tar.gz 包内 2 个文件完整读取", len(tar_summary) == 2
+    check("tar.gz 包内 03 子文件夹 2 个文件完整读取并按子文件夹命名",
+          len(tar_summary) == 2 and "_03_" in tar_out.name
           and (tar_summary["解析状态"] == "成功").all(),
-          f"rows={len(tar_summary)}")
+          f"rows={len(tar_summary)} name={tar_out.name}")
     if ok_7z_create:
         seven_out = next(o for o in outputs if o.parent == pack_7z.parent)
         seven_summary = read_sheet(seven_out, "Summary")
-        check("7z 包内文件通过内置 7-Zip 免手工解压读取成功",
-              len(seven_summary) == 1
+        check("7z 包内 04 子文件夹通过内置 7-Zip 免手工解压读取成功并按子文件夹命名",
+              len(seven_summary) == 1 and "_04_" in seven_out.name
               and seven_summary.iloc[0]["解析状态"] == "成功",
-              f"rows={len(seven_summary)}")
+              f"rows={len(seven_summary)} name={seven_out.name}")
 
     # 2) 添加一个根目录：自动递归发现子目录里的各 lot 压缩包
     root_report = core.run_analysis([str(lots)], output_prefix="根目录压缩包")
     root_groups = root_report["groups"]
     root_outputs = [Path(p) for p in root_report["output_paths"]]
-    check("给根目录自动发现各 lot 子目录中的压缩包并逐包独立输出",
+    check("给根目录自动发现各 lot 子目录中的压缩包并按子文件夹逐组输出",
           root_report["status"] == "success"
-          and root_report["group_count"] == len(paths)
+          and root_report["group_count"] == expected_groups
           and all(g["kind"] == "archive" for g in root_groups)
-          and len(root_outputs) == len(paths),
+          and len(root_outputs) == expected_groups,
           f"groups={root_report['group_count']} outputs={len(root_outputs)}")
     check("根目录发现压缩包时输出仍在各压缩包所在 lot 目录（未写到根目录）",
           all(out.parent in {zip_a.parent, tar_b.parent, pack_7z.parent}
@@ -825,10 +847,14 @@ def scenario_archives_multi_lot() -> None:
     shutil.copy2(zip_a, zip_s2)
     same_report = core.run_analysis([str(zip_s1), str(zip_s2)], output_prefix="同目录压缩包")
     same_outputs = [Path(p) for p in same_report["output_paths"]]
-    check("同一目录下多个压缩包：各生成独立 Excel，文件名不冲突",
-          same_report["status"] == "success" and len(same_outputs) == 2
-          and len(set(p.name for p in same_outputs)) == 2
-          and all(p.is_file() for p in same_outputs),
+    check("同一目录下多个压缩包：按子文件夹各生成独立 Excel，重名子文件夹自动补压缩包名不冲突",
+          same_report["status"] == "success" and len(same_outputs) == 4
+          and len(set(p.name for p in same_outputs)) == 4
+          and all(p.is_file() for p in same_outputs)
+          and any(p.name.startswith("同目录压缩包_packX_") and "_01_" in p.name
+                  for p in same_outputs)
+          and any(p.name.startswith("同目录压缩包_packY_") and "_01_" in p.name
+                  for p in same_outputs),
           str([p.name for p in same_outputs]))
 
     # 4) 扩展模块直接读压缩包（多个 lot 压缩包免解压）
@@ -844,8 +870,8 @@ def scenario_archives_multi_lot() -> None:
         and "DBINT_Summary" in sheet_names(p)
         for p in ext_outputs
     )
-    check("扩展模块直接读取多 lot 压缩包并输出独立 Excel",
-          ext_report["status"] == "success" and len(ext_outputs) == len(paths)
+    check("扩展模块直接读取多 lot 压缩包并按子文件夹输出独立 Excel",
+          ext_report["status"] == "success" and len(ext_outputs) == expected_groups
           and ext_sheet_ok
           and all(o.parent in {zip_a.parent, tar_b.parent, pack_7z.parent}
                   for o in ext_outputs),
@@ -864,7 +890,7 @@ def scenario_archives_multi_lot() -> None:
         group_count = len(source_set.groups)
     expected_total = 6 if ok_7z_create else 5
     check("重叠添加（根目录 + 其中压缩包）自动去重",
-          total_files == expected_total and group_count == len(paths),
+          total_files == expected_total and group_count == expected_groups,
           f"files={total_files} groups={group_count}")
 
 

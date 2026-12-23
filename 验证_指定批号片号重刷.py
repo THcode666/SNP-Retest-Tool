@@ -267,13 +267,19 @@ def scenario_core_basic() -> None:
     else:
         check("基础：未找到记录表列齐全（批号/片号/未找到原因）", False)
 
-    # 普通模式对照：不受新功能影响，全部 6 个 SNP 文件仍在一组
+    # 普通模式对照：不传 selective_pairs 时按压缩包内「直接含 SNP 的子文件夹」拆组
+    # SNP/A00123/WAFER/3、.../5、SNP/A00234/6、SNP/A00234/7、SNP/A00123 共 5 组 6 个文件
     normal_out = base / "normal_out"
     report2 = core.run_analysis([str(zip_path)], output_dir=str(normal_out), output_prefix="常规")
-    normal_files = pd.read_excel(report2["output_paths"][0], sheet_name="Summary")
-    check("基础：普通模式（不传 selective_pairs）仍按压缩包整体一组处理",
-          report2["group_count"] == 1 and report2["total"] == 6 and len(normal_files) == 6,
-          f"groups={report2['group_count']} total={report2['total']}")
+    normal_names = sorted(Path(p).name for p in report2["output_paths"])
+    normal_rows = sum(
+        len(pd.read_excel(p, sheet_name="Summary")) for p in report2["output_paths"]
+    )
+    check("基础：普通模式按压缩包内子文件夹拆成 5 组输出（合计 6 个文件）",
+          report2["group_count"] == 5 and report2["total"] == 6 and normal_rows == 6
+          and any(name.startswith("常规_3_") for name in normal_names)
+          and any(name.startswith("常规_A00123_") for name in normal_names),
+          f"groups={report2['group_count']} total={report2['total']} rows={normal_rows} names={normal_names}")
     check("基础：普通模式不含 selective 字段",
           "selective" not in report2)
 

@@ -1492,7 +1492,9 @@ def _build_selective_work_units(
     files_by_archive: dict[str, list[snp_vfs.SnpSourceFile]] = {}
     for group in source_set.groups:
         if group.kind == "archive":
-            files_by_archive.setdefault(group.key, []).extend(group.files)
+            # 压缩包内已按子文件夹拆成多个组，按 archive_key 归回所属压缩包的目录索引。
+            archive_key = group.archive_key or group.key
+            files_by_archive.setdefault(archive_key, []).extend(group.files)
     scans = list(source_set.archive_scans.values())
 
     selective: dict = {"requested": [], "found": [], "missing": []}

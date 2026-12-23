@@ -316,34 +316,57 @@ def get_gd_summary_columns(plan: dict) -> list[str]:
 # Touchstone 解析（带相位）
 # ============================================================================
 
-def _pair_to_db_phase(first: float, second: float, data_format: str
-                      ) -> tuple[float, float]:
-    """把一个复数对换算成 (dB, 相位_deg)。"""
+def _pair_to_components(first: float, second: float, data_format: str
+                        ) -> tuple[float, float, float, float]:
+    """
+    把一个复数对换算成 (dB, 相位_deg, 实部, 虚部)。
+
+    Touchstone 三种数据格式统一到复平面（相位按 Touchstone 约定为角度制）：
+      DB：|S| = 10^(dB/20)，Re = |S|cosφ，Im = |S|sinφ
+      MA：Re = M cosφ，Im = M sinφ
+      RI：Re / Im 直接取原值，再换算幅度与相位
+    """
     if data_format == "DB":
-        return float(first), float(second)
+        db, phase = float(first), float(second)
+        magnitude = 10.0 ** (db / 20.0)
+        radians = math.radians(phase)
+        return db, phase, magnitude * math.cos(radians), magnitude * math.sin(radians)
     if data_format == "MA":
         magnitude, phase = float(first), float(second)
         if magnitude <= 0:
-            return core.ZERO_MAGNITUDE_DB, phase
-        return 20.0 * math.log10(magnitude), phase
+            return core.ZERO_MAGNITUDE_DB, phase, 0.0, 0.0
+        radians = math.radians(phase)
+        return (
+            20.0 * math.log10(magnitude), phase,
+            magnitude * math.cos(radians), magnitude * math.sin(radians),
+        )
     if data_format == "RI":
         real, imag = float(first), float(second)
         magnitude = math.hypot(real, imag)
         db = core.ZERO_MAGNITUDE_DB if magnitude <= 0 else 20.0 * math.log10(magnitude)
         phase = math.degrees(math.atan2(imag, real)) if (real or imag) else 0.0
-        return db, phase
+        return db, phase, real, imag
     raise ValueError(f"无法识别的数据格式：{data_format}")
 
 
-def parse_traces(text: str, port_count: int,
-                 labels: list[str]) -> tuple[
-                     list[float], dict[str, list[float]], dict[str, list[float]]
-                 ]:
+def _pair_to_db_phase(first: float, second: float, data_format: str
+                      ) -> tuple[float, float]:
+    """把一个复数对换算成 (dB, 相位_deg)。"""
+    db, phase, _real, _imag = _pair_to_components(first, second, data_format)
+    return db, phase
+
+
+def _parse_traces_impl(text: str, port_count: int,
+                       labels: list[str]) -> tuple[
+    list[float], dict[str, list[float]], dict[str, list[float]],
+    dict[str, list[float]], dict[str, list[float]],
+]:
     """
     解析 N 端口 Touchstone，只换算指定的 S 参数。
 
-    返回 (排序后的频率列表 MHz, {标签: [dB]}, {标签: [相位_deg]})。
-    与 core.parse_snp_text 的区别：显式指定标签、同时保留相位供群时延计算。
+    返回 (排序后的频率列表 MHz, {标签: [dB]}, {标签: [相位_deg]},
+          {标签: [实部]}, {标签: [虚部]})。
+    供 parse_traces（dB/相位）与 parse_traces_reim（实部/虚部）共用。
     """
     unique_labels = list(dict.fromkeys(label.upper() for label in labels))
     if not unique_labels:
@@ -421,6 +444,8 @@ def parse_traces(text: str, port_count: int,
     frequencies: list[float] = []
     db_by_label: dict[str, list[float]] = {label: [] for label in unique_labels}
     phase_by_label: dict[str, list[float]] = {label: [] for label in unique_labels}
+    re_by_label: dict[str, list[float]] = {label: [] for label in unique_labels}
+    im_by_label: dict[str, list[float]] = {label: [] for label in unique_labels}
 
     for line_number, numbers in records:
         if len(numbers) != numbers_per_frequency:
@@ -433,18 +458,20 @@ def parse_traces(text: str, port_count: int,
             raise ValueError(f"第 {line_number} 行频率换算结果无效")
 
         data_values = numbers[1:]
-        cache: dict[int, tuple[float, float]] = {}
+        cache: dict[int, tuple[float, float, float, float]] = {}
         for pair_index in needed_indexes:
-            cache[pair_index] = _pair_to_db_phase(
+            cache[pair_index] = _pair_to_components(
                 data_values[pair_index * 2],
                 data_values[pair_index * 2 + 1],
                 data_format,
             )
         frequencies.append(freq_mhz)
         for label, pair_index in index_by_label.items():
-            db_value, phase_value = cache[pair_index]
+            db_value, phase_value, real_value, imag_value = cache[pair_index]
             db_by_label[label].append(db_value)
             phase_by_label[label].append(phase_value)
+            re_by_label[label].append(real_value)
+            im_by_label[label].append(imag_value)
 
     if not frequencies:
         raise ValueError("文件中没有生成有效的频率点")
@@ -452,11 +479,33 @@ def parse_traces(text: str, port_count: int,
     order = sorted(range(len(frequencies)), key=lambda i: frequencies[i])
     sorted_frequencies = [frequencies[i] for i in order]
     for label in unique_labels:
-        db_values = db_by_label[label]
-        phase_values = phase_by_label[label]
-        db_by_label[label] = [db_values[i] for i in order]
-        phase_by_label[label] = [phase_values[i] for i in order]
-    return sorted_frequencies, db_by_label, phase_by_label
+        for bucket in (db_by_label, phase_by_label, re_by_label, im_by_label):
+            values = bucket[label]
+            bucket[label] = [values[i] for i in order]
+    return sorted_frequencies, db_by_label, phase_by_label, re_by_label, im_by_label
+
+
+def parse_traces(text: str, port_count: int,
+                 labels: list[str]) -> tuple[
+                     list[float], dict[str, list[float]], dict[str, list[float]]
+                 ]:
+    """解析 N 端口 Touchstone，返回 (频率 MHz, {标签: [dB]}, {标签: [相位_deg]})。"""
+    freqs, db_by_label, phase_by_label, _re, _im = _parse_traces_impl(
+        text, port_count, labels
+    )
+    return freqs, db_by_label, phase_by_label
+
+
+def parse_traces_reim(text: str, port_count: int,
+                      labels: list[str]) -> tuple[
+                          list[float], dict[str, list[float]],
+                          dict[str, list[float]],
+                      ]:
+    """解析 N 端口 Touchstone，返回 (频率 MHz, {标签: [实部]}, {标签: [虚部]})。"""
+    freqs, _db, _phase, re_by_label, im_by_label = _parse_traces_impl(
+        text, port_count, labels
+    )
+    return freqs, re_by_label, im_by_label
 
 
 # ============================================================================

@@ -17,6 +17,9 @@ SNP 重测数据统计工具 —— 增强版图形界面。
 10. 分析选项与分析配置合并为一个区域，配置自动保存，下次启动自动加载；
 11. 指定批号/片号重刷：在压缩包内按文件夹名匹配批号与片号，每个命中组合
     单独输出「批号_片号.xlsx」，未找到的批号/片号记录在日志与未找到记录表。
+12. 压缩包内按「直接包含 SNP 的文件夹」自动分组，每组独立输出、文件名取子文件夹名；
+    独立「实虚部 Re/Im」页签：由 S 参数还原复数实部/虚部，频段内逐点管控判定，
+    独立按钮「开始实虚部重刷」、独立输出 REIM_* Excel。
 
 所有控件事件只在主线程执行，处理任务放后台线程，经队列回传日志。
 """
@@ -44,10 +47,11 @@ from tkinter import filedialog, messagebox, ttk
 
 import snp_core_pro as core
 import snp_ext_pro as ext_core
+import snp_reim_pro as reim_core
 import snp_vfs
 
 APP_NAME = "SNP 重测数据统计工具"
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.7.0"
 # 任务栏图标归属标识，随意改名会导致系统把窗口当成另一个程序
 APP_USER_MODEL_ID = "THcode.SNPRetestTool.2"
 
@@ -69,6 +73,7 @@ DEFAULT_POINT_ROWS = [
 
 DEFAULT_DBINT_ROWS = [dict(row) for row in ext_core.DEFAULT_DBINT_ROWS]
 DEFAULT_GD_ROWS = [dict(row) for row in ext_core.DEFAULT_GD_ROWS]
+DEFAULT_REIM_ROWS = [dict(row) for row in reim_core.DEFAULT_REIM_ROWS]
 
 PARAMETER_PATTERN = re.compile(r"^S([1-8])([1-8])$")
 
@@ -553,6 +558,20 @@ class SnpGuiProApp:
         self.ext_gd_enabled_var = tk.BooleanVar(value=True)
         self.ext_prefix_var = tk.StringVar(value="扩展重测结果")
 
+        # 实虚部（Re/Im）独立模块：独立页签、独立按钮、独立 Excel。
+        self.reim_rows: list[dict] = [dict(r) for r in DEFAULT_REIM_ROWS]
+        self.reim_editor_vars = {
+            "name": tk.StringVar(),
+            "s_param": tk.StringVar(),
+            "start_mhz": tk.StringVar(),
+            "end_mhz": tk.StringVar(),
+            "re_lower": tk.StringVar(),
+            "re_upper": tk.StringVar(),
+            "im_lower": tk.StringVar(),
+            "im_upper": tk.StringVar(),
+        }
+        self.reim_prefix_var = tk.StringVar(value="实虚部重测结果")
+
         # Spec 变更良率对比（what-if）：默认关闭，不影响原有分析流程。
         self.spec_compare_enabled_var = tk.BooleanVar(value=False)
         self.spec_compare_param_var = tk.StringVar(value="S31")
@@ -579,11 +598,51 @@ class SnpGuiProApp:
         self._refresh_point_table(select_index=0)
         self._refresh_dbint_table(select_index=0)
         self._refresh_gd_table(select_index=0)
+        self._refresh_reim_table(select_index=0)
         self._refresh_source_list()
+        self._fit_window_height()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<Configure>", self._on_configure)
         self.root.after(80, self._poll_events)
+
+    def _fit_window_height(self):
+        """保证窗口放得下分析配置页签的全部内容（屏幕不够时才截断）。
+
+        默认 0.86 屏高在 1080p 及以下分辨率会把配置页签压到只剩 1 行表格，
+        底部按钮被裁掉；这里按控件的实际需要高度抬高窗口，
+        上限为屏幕高度减 40 px，避免超出屏幕。
+        """
+        self.root.update_idletasks()
+        needed = self.root.winfo_reqheight()
+        screen_h = self.root.winfo_screenheight()
+        work_h = screen_h
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                class _Rect(ctypes.Structure):
+                    _fields_ = [
+                        ("left", ctypes.c_long), ("top", ctypes.c_long),
+                        ("right", ctypes.c_long), ("bottom", ctypes.c_long),
+                    ]
+                rect = _Rect()
+                # SPI_GETWORKAREA：屏幕去掉任务栏后的可用区域
+                if ctypes.windll.user32.SystemParametersInfoW(
+                    0x0030, 0, ctypes.byref(rect), 0
+                ):
+                    work_h = rect.bottom - rect.top
+            except Exception:
+                pass
+        # 标题栏 + 边框约占 40 px，否则窗口底部会压到任务栏下面
+        max_h = max(work_h - 40, 620)
+        height = min(max(self._win_height, needed), max_h)
+        if height != self._win_height:
+            self._win_height = height
+            # 让整个外框（含标题栏/边框）落在工作区内，别压住任务栏
+            top = max(work_h - height - 40, 0)
+            self.root.geometry(
+                f"{self._win_width}x{height}+{self._win_left}+{top}"
+            )
 
     # -------------------------- 窗口与自适应 --------------------------
     def _configure_window(self):
@@ -601,6 +660,9 @@ class SnpGuiProApp:
         self.root.geometry(f"{width}x{height}+{left}+{top}")
         self.root.minsize(860, 620)
         self.base_width = width
+        self._win_width = width
+        self._win_height = height
+        self._win_left = left
 
         # 窗口图标：交给多尺寸 ICO，由系统按当前 DPI 选最清晰的一档
         apply_window_icon(self.root)
@@ -650,20 +712,20 @@ class SnpGuiProApp:
 
     # -------------------------- 界面构建 --------------------------
     def _build_ui(self):
-        main = ttk.Frame(self.root, padding=12)
+        main = ttk.Frame(self.root, padding=6)
         main.pack(fill="both", expand=True)
         main.columnconfigure(0, weight=1)
         main.rowconfigure(2, weight=3)
         main.rowconfigure(3, weight=2)
 
         header = ttk.Frame(main)
-        header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         ttk.Label(header, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             header,
             text=(
                 "自动识别含 SNP 文件夹逐组输出 ｜ 指定批号/片号重刷（压缩包） ｜ "
-                "频段 / 频点 / Spec 对比 ｜ dBINT / 群时延 ｜ 配置自动保存"
+                "频段 / 频点 / Spec 对比 ｜ dBINT / 群时延 / 实虚部 ｜ 配置自动保存"
             ),
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(3, 0))
@@ -679,7 +741,7 @@ class SnpGuiProApp:
             text="1. 数据源（给根目录即可自动识别所有含 SNP 的子文件夹，也支持单文件/压缩包）",
             padding=10,
         )
-        frame.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        frame.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
 
@@ -707,7 +769,7 @@ class SnpGuiProApp:
         list_frame.rowconfigure(0, weight=1)
 
         self.source_list = tk.Listbox(
-            list_frame, selectmode="extended", height=3,
+            list_frame, selectmode="extended", height=2,
             font=(FONT_FAMILY, 9), activestyle="dotbox",
         )
         self.source_list.grid(row=0, column=0, sticky="nsew")
@@ -809,7 +871,7 @@ class SnpGuiProApp:
 
         # 第二行：输出路径（留空 = 各 SNP 原文件夹）
         path_row = ttk.Frame(frame)
-        path_row.grid(row=1, column=0, sticky="ew", pady=(8, 6))
+        path_row.grid(row=1, column=0, sticky="ew", pady=(6, 4))
         path_row.columnconfigure(1, weight=1)
         ttk.Label(path_row, text="输出路径：").grid(row=0, column=0, sticky="w")
         self.output_path_entry = ttk.Entry(
@@ -837,15 +899,18 @@ class SnpGuiProApp:
         point_tab = ttk.Frame(self.config_notebook, padding=6)
         spec_tab = ttk.Frame(self.config_notebook, padding=6)
         ext_tab = ttk.Frame(self.config_notebook, padding=6)
+        reim_tab = ttk.Frame(self.config_notebook, padding=6)
         self.config_notebook.add(band_tab, text=" 频段重刷 ")
         self.config_notebook.add(point_tab, text=" 频点清单 ")
         self.config_notebook.add(spec_tab, text=" Spec 变更良率对比 ")
         self.config_notebook.add(ext_tab, text=" dBINT / 群时延（独立模块） ")
+        self.config_notebook.add(reim_tab, text=" 实虚部 Re/Im ")
 
         self._build_band_tab(band_tab)
         self._build_point_tab(point_tab)
         self._build_spec_compare_tab(spec_tab)
         self._build_ext_tab(ext_tab)
+        self._build_reim_tab(reim_tab)
 
         self.controls_to_disable.extend([
             (self.analysis_mode_combo, "readonly"),
@@ -897,7 +962,7 @@ class SnpGuiProApp:
 
         columns = ("param", "band", "start", "end", "step", "lower", "upper")
         self.param_tree = ttk.Treeview(
-            parent, columns=columns, show="headings", height=6,
+            parent, columns=columns, show="headings", height=5,
         )
         headings = {
             "param": ("S 参数", 80), "band": ("频段名称", 120),
@@ -1166,7 +1231,7 @@ class SnpGuiProApp:
         self.controls_to_disable.append((self.ext_dbint_check, "normal"))
 
         columns = ("name", "param", "start", "end", "window", "extreme", "lower", "upper")
-        self.dbint_tree = ttk.Treeview(parent, columns=columns, show="headings", height=4)
+        self.dbint_tree = ttk.Treeview(parent, columns=columns, show="headings", height=3)
         headings = {
             "name": ("项目名称", 82), "param": ("S参数", 58),
             "start": ("起始 MHz", 76), "end": ("结束 MHz", 76),
@@ -1235,7 +1300,7 @@ class SnpGuiProApp:
         self.controls_to_disable.append((self.ext_gd_check, "normal"))
 
         columns = ("name", "param", "start", "end", "stat", "lower", "upper")
-        self.gd_tree = ttk.Treeview(parent, columns=columns, show="headings", height=4)
+        self.gd_tree = ttk.Treeview(parent, columns=columns, show="headings", height=3)
         headings = {
             "name": ("项目名称", 90), "param": ("S参数", 64),
             "start": ("起始 MHz", 86), "end": ("结束 MHz", 86),
@@ -1288,6 +1353,89 @@ class SnpGuiProApp:
             btn.pack(side="left", padx=(0, 6))
             self.controls_to_disable.append((btn, "normal"))
 
+    def _build_reim_tab(self, parent):
+        """实虚部（Re/Im）独立模块页签：独立配置、独立按钮、独立输出。"""
+        parent.columnconfigure(0, weight=1)
+        parent.rowconfigure(1, weight=1)
+
+        ttk.Label(
+            parent,
+            text=(
+                "射频 S 参数复数原理：S = Re + j·Im。DB 格式用 10^(dB/20)×cosφ / sinφ，"
+                "MA 格式用幅度×cosφ / sinφ，RI 格式直接取实部/虚部。"
+                "频段内逐点管控：所有扫描点都在限内才 PASS，上下限留空的一端不判定。"
+            ),
+            style="Hint.TLabel",
+            wraplength=1000,
+            justify="left",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 4))
+
+        columns = (
+            "name", "param", "start", "end",
+            "re_lower", "re_upper", "im_lower", "im_upper",
+        )
+        self.reim_tree = ttk.Treeview(parent, columns=columns, show="headings", height=4)
+        headings = {
+            "name": ("项目名称", 88), "param": ("S参数", 56),
+            "start": ("起始 MHz", 78), "end": ("结束 MHz", 78),
+            "re_lower": ("实部下限", 82), "re_upper": ("实部上限", 82),
+            "im_lower": ("虚部下限", 82), "im_upper": ("虚部上限", 82),
+        }
+        for col in columns:
+            self.reim_tree.heading(col, text=headings[col][0])
+            self.reim_tree.column(col, width=headings[col][1], anchor="w")
+        self.reim_tree.grid(row=1, column=0, sticky="nsew")
+        self.reim_tree.bind("<<TreeviewSelect>>", self._on_reim_selected)
+        self.controls_to_disable.append((self.reim_tree, "normal"))
+
+        editor = ttk.Frame(parent)
+        editor.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        fields = [
+            ("name", "名称", 9), ("s_param", "S参数", 6),
+            ("start_mhz", "起始", 7), ("end_mhz", "结束", 7),
+            ("re_lower", "实部下限", 7), ("re_upper", "实部上限", 7),
+            ("im_lower", "虚部下限", 7), ("im_upper", "虚部上限", 7),
+        ]
+        for index, (key, label, width) in enumerate(fields):
+            ttk.Label(editor, text=label).grid(
+                row=0, column=index * 2, sticky="w", padx=(0, 2)
+            )
+            widget = ttk.Entry(
+                editor, textvariable=self.reim_editor_vars[key], width=width
+            )
+            widget.grid(row=0, column=index * 2 + 1, sticky="w", padx=(0, 6))
+            self.controls_to_disable.append((widget, "normal"))
+
+        ops = ttk.Frame(parent)
+        ops.grid(row=3, column=0, sticky="w", pady=(6, 0))
+        for text, command in [
+            ("添加为新行", self.add_reim_row),
+            ("更新选中行", self.update_reim_row),
+            ("删除选中行", self.delete_reim_row),
+            ("恢复默认", self.restore_default_reim),
+        ]:
+            btn = ttk.Button(ops, text=text, command=command)
+            btn.pack(side="left", padx=(0, 6))
+            self.controls_to_disable.append((btn, "normal"))
+
+        bar = ttk.Frame(parent)
+        bar.grid(row=4, column=0, sticky="ew", pady=(8, 0))
+        ttk.Label(bar, text="实虚部结果前缀：").pack(side="left")
+        prefix_entry = ttk.Entry(bar, textvariable=self.reim_prefix_var, width=18)
+        prefix_entry.pack(side="left", padx=(2, 8))
+        self.reim_start_button = ttk.Button(
+            bar, text="开始实虚部重刷（独立输出）",
+            command=self.start_reim_processing, style="Accent.TButton",
+        )
+        self.reim_start_button.pack(side="left")
+        ttk.Label(
+            bar,
+            text="与正常重刷、dBINT/群时延分开运行，输出独立 Excel（REIM_* 工作表）",
+            style="Hint.TLabel",
+        ).pack(side="left", padx=(10, 0))
+        self.controls_to_disable.append((prefix_entry, "normal"))
+        self.controls_to_disable.append((self.reim_start_button, "normal"))
+
     def _parameter_labels(self) -> tuple[str, ...]:
         """当前已配置频段的 S 参数标签（去重、保持界面顺序）。"""
         labels: list[str] = []
@@ -1313,7 +1461,7 @@ class SnpGuiProApp:
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
 
-        self.log_text = tk.Text(frame, height=8, wrap="none", font=(FONT_FAMILY, 9))
+        self.log_text = tk.Text(frame, height=4, wrap="none", font=(FONT_FAMILY, 9))
         self.log_text.grid(row=0, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=scroll.set)
@@ -1734,6 +1882,110 @@ class SnpGuiProApp:
         self.gd_rows = [dict(r) for r in DEFAULT_GD_ROWS]
         self._refresh_gd_table(select_index=0)
 
+    # -------------------------- 实虚部配置表操作 --------------------------
+    def _refresh_reim_table(self, select_index=None):
+        self.reim_tree.delete(*self.reim_tree.get_children())
+        for row in self.reim_rows:
+            self.reim_tree.insert("", "end", values=(
+                row.get("name", ""), row.get("s_param", ""),
+                row.get("start_mhz", ""), row.get("end_mhz", ""),
+                row.get("re_lower", ""), row.get("re_upper", ""),
+                row.get("im_lower", ""), row.get("im_upper", ""),
+            ))
+        children = self.reim_tree.get_children()
+        if children and select_index is not None:
+            index = min(select_index, len(children) - 1)
+            self.reim_tree.selection_set(children[index])
+
+    def _on_reim_selected(self, _event=None):
+        selected = self.reim_tree.selection()
+        if not selected:
+            return
+        values = self.reim_tree.item(selected[0], "values")
+        if len(values) < 8:
+            return
+        for key, value in zip(
+            ("name", "s_param", "start_mhz", "end_mhz",
+             "re_lower", "re_upper", "im_lower", "im_upper"), values
+        ):
+            self.reim_editor_vars[key].set(value)
+
+    def _read_reim_editor_row(self) -> dict:
+        name = self.reim_editor_vars["name"].get().strip()
+        if not name:
+            raise ValueError("项目名称不能为空")
+        s_param = self.reim_editor_vars["s_param"].get().strip().upper()
+        if not PARAMETER_PATTERN.match(s_param):
+            raise ValueError("S 参数格式应为 S11~S88，例如 S31")
+        numbers = {}
+        for key, label in (("start_mhz", "起始频率"), ("end_mhz", "结束频率")):
+            text = self.reim_editor_vars[key].get().strip()
+            try:
+                numbers[key] = float(text)
+            except ValueError as exc:
+                raise ValueError(f"{label}必须是数字") from exc
+        if numbers["start_mhz"] >= numbers["end_mhz"]:
+            raise ValueError("起始频率必须小于结束频率")
+        limits = {}
+        for key, label in (
+            ("re_lower", "实部下限"), ("re_upper", "实部上限"),
+            ("im_lower", "虚部下限"), ("im_upper", "虚部上限"),
+        ):
+            text = self.reim_editor_vars[key].get().strip()
+            if text:
+                try:
+                    float(text)
+                except ValueError as exc:
+                    raise ValueError(f"{label}必须是数字") from exc
+            limits[key] = text
+        for low_key, up_key, label in (
+            ("re_lower", "re_upper", "实部"), ("im_lower", "im_upper", "虚部"),
+        ):
+            if (limits[low_key] and limits[up_key]
+                    and float(limits[low_key]) > float(limits[up_key])):
+                raise ValueError(f"{label}下限不能大于上限")
+        return {
+            "name": name, "s_param": s_param,
+            "start_mhz": str(numbers["start_mhz"]),
+            "end_mhz": str(numbers["end_mhz"]),
+            **limits,
+        }
+
+    def add_reim_row(self):
+        try:
+            row = self._read_reim_editor_row()
+        except ValueError as exc:
+            messagebox.showwarning("实虚部配置无效", str(exc), parent=self.root)
+            return
+        self.reim_rows.append(row)
+        self._refresh_reim_table(select_index=len(self.reim_rows) - 1)
+
+    def update_reim_row(self):
+        selected = self.reim_tree.selection()
+        if not selected:
+            messagebox.showwarning("未选中", "请先选中一行实虚部配置。", parent=self.root)
+            return
+        try:
+            row = self._read_reim_editor_row()
+        except ValueError as exc:
+            messagebox.showwarning("实虚部配置无效", str(exc), parent=self.root)
+            return
+        index = self.reim_tree.index(selected[0])
+        self.reim_rows[index] = row
+        self._refresh_reim_table(select_index=index)
+
+    def delete_reim_row(self):
+        selected = self.reim_tree.selection()
+        if not selected:
+            return
+        index = self.reim_tree.index(selected[0])
+        self.reim_rows.pop(index)
+        self._refresh_reim_table(select_index=min(index, len(self.reim_rows) - 1))
+
+    def restore_default_reim(self):
+        self.reim_rows = [dict(r) for r in DEFAULT_REIM_ROWS]
+        self._refresh_reim_table(select_index=0)
+
     # -------------------------- 频点清单操作 --------------------------
     def _refresh_point_table(self, select_index=None):
         self.point_tree.delete(*self.point_tree.get_children())
@@ -2072,6 +2324,8 @@ class SnpGuiProApp:
             "dbint_rows": [dict(row) for row in self.dbint_rows],
             "gd_rows": [dict(row) for row in self.gd_rows],
             "ext_prefix": self.ext_prefix_var.get(),
+            "reim_rows": [dict(row) for row in self.reim_rows],
+            "reim_prefix": self.reim_prefix_var.get(),
         }
 
     def _apply_config(self, data: dict) -> None:
@@ -2145,6 +2399,11 @@ class SnpGuiProApp:
             self.gd_rows = rows
         if isinstance(data.get("ext_prefix"), str):
             self.ext_prefix_var.set(data["ext_prefix"])
+        rows = self._clean_config_rows(data.get("reim_rows"), DEFAULT_REIM_ROWS[0])
+        if rows:
+            self.reim_rows = rows
+        if isinstance(data.get("reim_prefix"), str):
+            self.reim_prefix_var.set(data["reim_prefix"])
 
     def save_config(self, silent: bool = False) -> bool:
         """把当前全部配置写入 JSON；silent=True 用于自动保存，不弹窗。"""
@@ -2259,6 +2518,10 @@ class SnpGuiProApp:
             "DBINT_ITEMS": [dict(row) for row in self.dbint_rows],
             "GD_ITEMS": [dict(row) for row in self.gd_rows],
         }
+
+    def _build_reim_settings(self) -> dict:
+        """实虚部模块配置，独立于正常重刷与 dBINT / 群时延设置。"""
+        return {"REIM_ITEMS": [dict(row) for row in self.reim_rows]}
 
     def start_processing(self):
         if self.running:
@@ -2517,6 +2780,116 @@ class SnpGuiProApp:
         )
         self.worker.start()
 
+    def start_reim_processing(self):
+        """独立运行实虚部（Re/Im）重刷，不触发正常 SNP 重刷与扩展模块，输出独立 Excel。"""
+        if self.running:
+            return
+        if not self.source_paths:
+            messagebox.showwarning(
+                "无数据源", "请先添加 SNP 文件、文件夹或压缩包。", parent=self.root
+            )
+            return
+        if self.selective_enabled_var.get():
+            messagebox.showwarning(
+                "指定重刷仅用于「开始处理」",
+                "当前勾选了「指定批号/片号重刷」，该功能只作用于普通 SNP 重刷（开始处理）。\n"
+                "实虚部重刷会处理全部数据；如果只想重刷指定批号/片号，"
+                "请使用「开始处理」，或取消勾选后再运行实虚部重刷。",
+                parent=self.root,
+            )
+            return
+
+        try:
+            settings = self._build_reim_settings()
+            reim_core.apply_reim_settings(settings)
+            reim_core.validate_reim_configuration()
+        except Exception as exc:
+            messagebox.showerror("实虚部配置校验失败", str(exc), parent=self.root)
+            return
+
+        output_dir = self._resolve_output_dir()
+        if not self._validate_output_dir(output_dir):
+            return
+        self.output_dir = output_dir
+        self.save_config(silent=True)
+
+        self._set_running(True)
+        self._append_log("─" * 76)
+        self._append_log("开始实虚部（Re/Im）重刷（独立模块，与正常 SNP 重刷、dBINT/群时延分开输出）")
+        desc = "；".join(
+            f"{item['name']} {str(item.get('s_param', '')).upper()} "
+            f"{item.get('start_mhz')}~{item.get('end_mhz')}MHz "
+            f"实部[{item.get('re_lower') or '-∞'}, {item.get('re_upper') or '+∞'}] "
+            f"虚部[{item.get('im_lower') or '-∞'}, {item.get('im_upper') or '+∞'}]"
+            for item in settings["REIM_ITEMS"]
+        )
+        self._append_log(f"实虚部：{desc or '（无配置）'}")
+        self._append_log(
+            "判定口径：频段内逐点管控（所有扫描点都在限内才 PASS，留空的一端不判定）；"
+            "DB/MA 由幅度相位换算实虚部，RI 直接取实虚部"
+        )
+        if self.output_dir is None:
+            self._append_log(
+                "输出位置：各 SNP 所在文件夹（独立 实虚部重测结果_*.xlsx，"
+                "不会覆盖正常重刷与扩展结果）"
+            )
+        else:
+            self._append_log(f"实虚部结果目录：{self.output_dir}")
+        self.status_var.set("正在运行实虚部（Re/Im）重刷…")
+
+        # 与正常处理一致：Tk 变量只在主线程读取后再交给后台线程。
+        paths = list(self.source_paths)
+        output_dir = self.output_dir
+        prefix = self.reim_prefix_var.get().strip() or "实虚部重测结果"
+        recursive = self.recursive_var.get()
+
+        def on_file_progress(i, total, name):
+            self.event_queue.put(
+                ("progress", f"[实虚部 {i}/{total}] {Path(name).name}")
+            )
+
+        def on_group_progress(index, total_groups, label, phase, done, count):
+            prefix_text = (
+                f"[实虚部 文件夹 {index}/{total_groups}] {label}"
+                if total_groups > 1 else f"[实虚部 文件夹] {label}"
+            )
+            if phase == "start":
+                self.event_queue.put(("progress", f"{prefix_text} 开始处理…"))
+            elif phase == "export":
+                self.event_queue.put(("progress", f"{prefix_text} 正在写入 Excel…"))
+            elif phase == "done":
+                self.event_queue.put(("progress", f"{prefix_text} 完成"))
+            elif phase == "failed":
+                self.event_queue.put(("log", f"  ✗ {prefix_text} 输出失败"))
+
+        def worker():
+            try:
+                with contextlib.redirect_stderr(_QueueWriter(self.event_queue)):
+                    report = reim_core.run_reim_analysis(
+                        paths=paths,
+                        output_dir=output_dir,
+                        output_prefix=prefix,
+                        recursive=recursive,
+                        progress=on_file_progress,
+                        group_progress=on_group_progress,
+                    )
+                self.event_queue.put(("reim_done", report))
+            except Exception as exc:
+                self.event_queue.put(("reim_done", {
+                    "status": "export_failed",
+                    "output_path": None,
+                    "output_paths": [],
+                    "groups": [],
+                    "errors": [str(exc)],
+                    "total": 0, "success": 0, "failed": 0,
+                    "reim_item_count": len(settings["REIM_ITEMS"]),
+                }))
+
+        self.worker = threading.Thread(
+            target=worker, name="SNP-Reim-Worker", daemon=True
+        )
+        self.worker.start()
+
     def _set_running(self, running: bool):
         self.running = running
         for item in self.controls_to_disable:
@@ -2547,6 +2920,8 @@ class SnpGuiProApp:
                     self._processing_done(payload)
                 elif kind == "ext_done":
                     self._ext_processing_done(payload)
+                elif kind == "reim_done":
+                    self._reim_processing_done(payload)
         except queue.Empty:
             pass
         self.root.after(80, self._poll_events)
@@ -3040,6 +3415,145 @@ class SnpGuiProApp:
                 parent=self.root,
             )
 
+    def _reim_processing_done(self, report: dict):
+        """实虚部（Re/Im）独立模块完成后的汇总、日志与弹窗。"""
+        self._set_running(False)
+        status = report.get("status")
+        for error in report.get("errors", []):
+            self._append_log(f"提示：{error}")
+
+        if status == "success":
+            groups = report.get("groups") or []
+            succeeded_groups = [
+                g for g in groups if g.get("status") == "success"
+            ]
+            output_paths = report.get("output_paths") or [
+                g.get("output_path") for g in succeeded_groups
+                if g.get("output_path")
+            ]
+            group_count = report.get("group_count", len(groups))
+            succeeded_count = report.get("succeeded_groups", len(succeeded_groups))
+            failed_groups = report.get("failed_groups", 0)
+
+            if self.output_dir is not None:
+                self.last_output_dir = Path(self.output_dir)
+            elif succeeded_groups:
+                dirs = [
+                    Path(g["output_dir"]) for g in succeeded_groups
+                    if g.get("output_dir")
+                ]
+                if len(dirs) == 1:
+                    self.last_output_dir = dirs[0]
+                elif dirs:
+                    try:
+                        self.last_output_dir = Path(
+                            os.path.commonpath([str(d) for d in dirs])
+                        )
+                    except ValueError:
+                        self.last_output_dir = dirs[0]
+            else:
+                self.last_output_dir = None
+            self.open_dir_button.configure(
+                state="normal" if self.last_output_dir else "disabled"
+            )
+
+            total = report.get("total", 0)
+            success = report.get("success", 0)
+            failed = report.get("failed", 0)
+            judged = report.get("judged") or 0
+            passed = report.get("passed") or 0
+            yield_pct = report.get("yield_pct")
+            if judged:
+                module_line = f"\n实虚部判定：PASS {passed}/{judged} = {yield_pct}%"
+                status_bits = f"；实虚部良率 {yield_pct}%"
+            else:
+                module_line = "\n实虚部：无 Spec 判定结果（上下限均留空）"
+                status_bits = ""
+
+            self._append_log("实虚部各文件夹结果：")
+            for idx, item in enumerate(groups, 1):
+                if item.get("status") == "success":
+                    self._append_log(
+                        f"  [{idx}/{len(groups)}] {item['group']}："
+                        f"文件 {item['total']}，成功 {item['success']}，"
+                        f"失败 {item['failed']}，"
+                        f"判定 PASS {item.get('passed', 0)}/{item.get('judged', 0)}"
+                        f" → {item['output_path']}"
+                    )
+                else:
+                    self._append_log(
+                        f"  [{idx}/{len(groups)}] {item['group']}：输出失败 "
+                        + "；".join(item.get("errors") or [])
+                    )
+
+            group_text = ""
+            if group_count > 1:
+                group_text = (
+                    f"\n已对 {succeeded_count}/{group_count} 个含 SNP 的"
+                    "文件夹/压缩包内子文件夹独立输出实虚部结果。"
+                )
+                if failed_groups:
+                    group_text += f"\n写入失败的文件夹：{failed_groups} 个（详见日志）。"
+                location_text = (
+                    f"\n\n输出位置：{self.last_output_dir}\n（各 SNP 文件夹内）"
+                )
+                if output_paths:
+                    # 多组时把实际文件名列出来，压缩包子文件夹的输出目录与文件名
+                    # 不一定能直观对应（都落在压缩包所在目录），列出来便于核对。
+                    shown = output_paths[:8]
+                    lines = [f"  · {p}" for p in shown]
+                    if len(output_paths) > len(shown):
+                        lines.append(f"  · …共 {len(output_paths)} 个文件")
+                    location_text += "\n" + "\n".join(lines)
+            elif len(succeeded_groups) == 1:
+                location_text = f"\n\n{output_paths[0]}"
+            else:
+                location_text = ""
+
+            if group_count > 1:
+                status_text = (
+                    f"完成（实虚部）：{succeeded_count}/{group_count} 个文件夹独立输出；"
+                    f"总数 {total}，成功 {success}，失败 {failed}"
+                )
+            else:
+                status_text = (
+                    f"完成（实虚部）：总数 {total}，成功 {success}，失败 {failed}"
+                )
+            self.status_var.set(status_text + status_bits)
+            if output_paths:
+                self._append_log("实虚部 Excel 已生成：" + " | ".join(output_paths))
+
+            message = (
+                f"实虚部（Re/Im）重刷完成\n"
+                f"总数 {total}，成功 {success}，失败 {failed}"
+                f"{module_line}{group_text}{location_text}"
+            )
+            if failed_groups:
+                messagebox.showwarning(
+                    "实虚部重刷完成（部分文件夹写入失败）", message, parent=self.root
+                )
+            else:
+                messagebox.showinfo("实虚部重刷完成", message, parent=self.root)
+        elif status == "no_data":
+            errors = report.get("errors") or []
+            self.status_var.set("实虚部重刷：没有可处理的数据")
+            self._append_log("实虚部重刷未发现可处理的 SNP 文件：")
+            for error in errors[:20]:
+                self._append_log(f"  · {error}")
+            messagebox.showwarning(
+                "没有找到可处理的 SNP 文件",
+                "所选路径下没有找到可解析的 SNP 文件。\n"
+                + ("\n".join(errors[:6]) if errors else ""),
+                parent=self.root,
+            )
+        else:
+            self.status_var.set("实虚部重刷失败")
+            messagebox.showerror(
+                "实虚部重刷失败",
+                "\n".join(report.get("errors", ["未知错误"]))[:600],
+                parent=self.root,
+            )
+
     def _append_log(self, message: str):
         self.log_text.insert("end", message + "\n")
         self.log_text.see("end")
@@ -3353,6 +3867,39 @@ def run_selftest(argv: list[str]) -> int:
         except Exception as exc:
             emit(f"扩展重刷  ：自检异常：{exc}")
         ok = ok and ext_ok
+
+        # 实虚部独立模块自检：示例数据 + 相位换算实虚部，限值取 [-1, 1]
+        reim_ok = False
+        try:
+            reim_core.apply_reim_settings({"REIM_ITEMS": [{
+                "name": "自检", "s_param": "S31",
+                "start_mhz": "4000", "end_mhz": "4400",
+                "re_lower": "-1", "re_upper": "1",
+                "im_lower": "-1", "im_upper": "1",
+            }]})
+            reim_core.validate_reim_configuration()
+            reim_report = reim_core.run_reim_analysis(
+                paths=[target], output_dir=app_dir(),
+                output_prefix="自检实虚部", recursive=True,
+            )
+            if reim_report.get("status") == "success":
+                emit(
+                    f"实虚部重刷：判定 PASS {reim_report.get('passed', 0)}/"
+                    f"{reim_report.get('judged', 0)} = {reim_report.get('yield_pct')}%，"
+                    f"文件 {reim_report.get('success')}/{reim_report.get('total')} 成功"
+                )
+                reim_ok = inspect_outputs(
+                    "实虚部自检", reim_report,
+                    {"REIM_Wafer_Summary", "REIM_Summary", "REIM_Detail", "Failed_Files"},
+                )
+            else:
+                emit(
+                    "实虚部重刷：未执行（"
+                    + "; ".join(reim_report.get("errors", [])[:3]) + "）"
+                )
+        except Exception as exc:
+            emit(f"实虚部重刷：自检异常：{exc}")
+        ok = ok and reim_ok
 
         emit("结论       ：" + ("通过" if ok else "未通过"))
     except Exception:

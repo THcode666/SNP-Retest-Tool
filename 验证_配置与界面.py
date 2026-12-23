@@ -172,9 +172,9 @@ def scenario_no_scan_and_exact() -> None:
               and not is_descendant(app.analysis_mode_combo, app.config_notebook))
         tabs = [app.config_notebook.tab(i, "text").strip()
                 for i in range(len(app.config_notebook.tabs()))]
-        check("页签保持四类配置",
+        check("页签包含频段/频点/Spec 对比/扩展模块/实虚部",
               tabs == ["频段重刷", "频点清单", "Spec 变更良率对比",
-                       "dBINT / 群时延（独立模块）"], str(tabs))
+                       "dBINT / 群时延（独立模块）", "实虚部 Re/Im"], str(tabs))
     finally:
         root.destroy()
 

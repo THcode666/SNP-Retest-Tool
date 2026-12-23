@@ -282,6 +282,7 @@ def scenario_archive_in_root() -> None:
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.write(GOOD1, "inner/WAFER22/a_site_1_1.s4p")
         zf.write(GOOD2, "inner/WAFER22/b_site_2_2.s4p")
+        zf.write(GOOD1, "inner2/deep/WAFER23/c_site_3_3.s4p")
         zf.writestr("inner/note.txt", "not snp")
 
     apply_settings(base_settings())
@@ -291,23 +292,28 @@ def scenario_archive_in_root() -> None:
         by_kind.setdefault(item["kind"], []).append(item)
     folder_groups = by_kind.get("folder", [])
     archive_groups = by_kind.get("archive", [])
-    check("根目录下文件夹与压缩包各自分组",
+    check("根目录下文件夹独立成组、压缩包按包内子文件夹拆成 2 组",
           report["status"] == "success" and len(folder_groups) == 1
-          and len(archive_groups) == 1 and report["total"] == 4,
+          and len(archive_groups) == 2 and report["total"] == 5,
           f"folder={len(folder_groups)} archive={len(archive_groups)} total={report['total']}")
-    if folder_groups and archive_groups:
-        fg, ag = folder_groups[0], archive_groups[0]
+    if folder_groups and len(archive_groups) == 2:
+        fg = folder_groups[0]
         check("文件夹组输出在其 SNP 文件夹内",
               Path(fg["output_path"]).parent == folder.resolve()
               and fg["total"] == 2,
               fg["output_path"])
-        check("压缩包组输出在压缩包所在目录且文件名带包名",
-              Path(ag["output_path"]).parent == zip_dir.resolve()
-              and "pack" in Path(ag["output_path"]).name
-              and ag["total"] == 2,
-              ag["output_path"])
-    check("压缩包未被修改，内部嵌套目录作为一整个组读取",
-          zip_path.is_file() and len(xlsx_under(root)) == 2,
+        by_total = {g["total"]: g for g in archive_groups}
+        ag22, ag23 = by_total.get(2), by_total.get(1)
+        check("压缩包组输出在压缩包所在目录且文件名取子文件夹名（WAFER22 / WAFER23）",
+              bool(ag22) and bool(ag23)
+              and Path(ag22["output_path"]).parent == zip_dir.resolve()
+              and Path(ag23["output_path"]).parent == zip_dir.resolve()
+              and "_WAFER22_" in Path(ag22["output_path"]).name
+              and "_WAFER23_" in Path(ag23["output_path"]).name
+              and "pack" not in Path(ag22["output_path"]).name.lower(),
+              f"{ag22 and ag22['output_path']} | {ag23 and ag23['output_path']}")
+    check("压缩包未被修改，包内不同子文件夹各自独立输出（2 份）",
+          zip_path.is_file() and len(xlsx_under(root)) == 3,
           f"xlsx={len(xlsx_under(root))}")
 
 

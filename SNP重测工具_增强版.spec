@@ -8,7 +8,7 @@ a = Analysis(
     # 图标必须打进包里：窗口图标靠 iconbitmap 读这个 ICO，
     # 不打进去的话 EXE 里就没有资源可读，任务栏只能显示 Tk 默认图标。
     datas=[('app_icon.ico', '.'), ('app_icon.png', '.')],
-    hiddenimports=['pandas', 'openpyxl'],
+    hiddenimports=['pandas', 'openpyxl', 'snp_reim_pro'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
